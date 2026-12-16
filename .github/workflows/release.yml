@@ -45,12 +45,27 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
-      - name: Install cross
+      - name: Install cross (Linux musl)
+        if: matrix.os == 'linux'
         uses: taiki-e/install-action@cross
 
-      - name: Build release binary
+      - name: Install mingw-w64 (Windows)
+        if: matrix.os == 'windows'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+
+      - name: Build release binary (Linux)
+        if: matrix.os == 'linux'
         run: cross build --release --target ${{ matrix.target }}
+
+      - name: Build release binary (Windows)
+        if: matrix.os == 'windows'
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Package Linux tarball
         if: matrix.os == 'linux'

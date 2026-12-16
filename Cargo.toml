@@ -20,7 +20,7 @@ md-5 = "0.10"
 mime_guess = "2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "cookies"] }
-rquickjs = { version = "0.9", features = ["futures", "loader", "classes", "parallel"] }
+rquickjs = { version = "0.9", features = ["futures", "loader", "classes", "parallel", "bindgen"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = "8"
 serde = { version = "1.0", features = ["derive"] }
