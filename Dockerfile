@@ -8,7 +8,7 @@ RUN npm run build
 
 # Stage 2: Build static Rust binary
 FROM rust:alpine AS rust-builder
-RUN apk add --no-cache musl-dev
+RUN apk add --no-cache musl-dev clang-dev
 WORKDIR /app
 COPY Cargo.toml ./
 COPY src ./src
