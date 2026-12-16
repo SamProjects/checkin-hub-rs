@@ -1,0 +1,1113 @@
+use crate::config::{AppConfig, NotifyConfig};
+use crate::db::Database;
+use crate::notify::Notifier;
+use crate::plugin_mgr;
+use crate::runner::{execute_task, format_notification};
+use crate::store::KvStore;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{delete, get, post, put};
+use axum::Router;
+use rand::RngCore;
+use rust_embed::RustEmbed;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+use tower_http::cors::CorsLayer;
+use tracing::info;
+
+#[derive(RustEmbed)]
+#[folder = "web/dist"]
+struct WebAssets;
+
+#[derive(Clone)]
+pub struct WebState {
+    pub db: Database,
+    pub store: KvStore,
+    pub config: Arc<AppConfig>,
+}
+
+fn sha256_hex(input: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(input.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn random_hex(len: usize) -> String {
+    let mut bytes = vec![0u8; len];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+fn get_or_init_secret(db: &Database) -> String {
+    if let Ok(Some(s)) = db.get_setting("auth_secret") {
+        return s;
+    }
+    let s = random_hex(32);
+    let _ = db.set_setting("auth_secret", &s);
+    s
+}
+
+fn issue_token(db: &Database, username: &str) -> String {
+    let secret = get_or_init_secret(db);
+    let exp = chrono::Utc::now().timestamp() + 7 * 86400;
+    let payload = format!("{username}:{exp}");
+    let sig = sha256_hex(&format!("{payload}:{secret}"));
+    format!("{payload}:{sig}")
+}
+
+fn verify_auth(db: &Database, headers: &HeaderMap) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or_else(|| {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "未登录或登录已过期" })),
+            )
+        })?;
+
+    let parts: Vec<&str> = token.split(':').collect();
+    if parts.len() != 3 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "无效的会话令牌" })),
+        ));
+    }
+    let (user, exp_str, sig) = (parts[0], parts[1], parts[2]);
+    let exp: i64 = exp_str.parse().unwrap_or(0);
+    if chrono::Utc::now().timestamp() > exp {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "登录已过期，请重新登录" })),
+        ));
+    }
+    let secret = get_or_init_secret(db);
+    let expected = sha256_hex(&format!("{user}:{exp}:{secret}"));
+    if sig != expected {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "令牌校验失败" })),
+        ));
+    }
+    Ok(user.to_string())
+}
+
+pub fn build_router(state: WebState) -> Router {
+    Router::new()
+        // Auth endpoints
+        .route("/api/auth/status", get(auth_status))
+        .route("/api/auth/setup", post(auth_setup))
+        .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/password", post(auth_change_password))
+        .route("/api/auth/logs", get(auth_login_logs))
+        // Protected API endpoints
+        .route("/api/dashboard", get(get_dashboard))
+        .route("/api/tasks", get(list_tasks).post(create_task))
+        .route("/api/tasks/{id}", put(update_task).delete(delete_task))
+        .route("/api/tasks/{id}/toggle", post(toggle_task))
+        .route("/api/tasks/{id}/run", post(run_task_now))
+        .route("/api/envs", get(list_envs).post(create_env))
+        .route("/api/envs/{id}", put(update_env).delete(delete_env))
+        .route("/api/subscriptions", get(list_subs).post(create_sub))
+        .route("/api/subscriptions/{id}", put(update_sub).delete(delete_sub))
+        .route("/api/subscriptions/{id}/sync", post(sync_sub))
+        .route("/api/scripts", get(list_scripts).post(save_script))
+        .route("/api/scripts/{name}", get(read_script).delete(delete_script))
+        .route("/api/logs", get(list_logs))
+        .route("/api/notify", get(get_notify).put(save_notify))
+        .route("/api/notify/test", post(test_notify))
+        .fallback(static_handler)
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}
+
+pub async fn serve(state: WebState, host: &str, port: u16) -> anyhow::Result<()> {
+    let app = build_router(state);
+    let addr = format!("{host}:{port}");
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    info!(address = %addr, "Web UI server listening");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn static_handler(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let target = if path.is_empty() { "index.html" } else { path };
+
+    let asset = WebAssets::get(target).or_else(|| WebAssets::get("index.html"));
+    match asset {
+        Some(content) => {
+            let mime = mime_guess::from_path(target).first_or_octet_stream();
+            ([(header::CONTENT_TYPE, mime.as_ref())], content.data).into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "404 Not Found").into_response(),
+    }
+}
+
+async fn auth_status(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    let initialized = st
+        .db
+        .get_setting("auth_password_hash")
+        .ok()
+        .flatten()
+        .is_some();
+    let username = st
+        .db
+        .get_setting("auth_username")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "admin".to_string());
+    let authenticated = initialized && verify_auth(&st.db, &headers).is_ok();
+    Json(json!({
+        "initialized": initialized,
+        "authenticated": authenticated,
+        "username": if authenticated { Some(username) } else { None },
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+#[derive(Deserialize)]
+struct AuthPayload {
+    username: String,
+    password: String,
+}
+
+async fn auth_setup(
+    State(st): State<WebState>,
+    Json(body): Json<AuthPayload>,
+) -> impl IntoResponse {
+    if st
+        .db
+        .get_setting("auth_password_hash")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "管理员账号已初始化，请直接登录" })),
+        );
+    }
+    let user = body.username.trim();
+    if user.is_empty() || body.password.len() < 6 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "用户名不能为空，且密码长度至少 6 位" })),
+        );
+    }
+    let salt = random_hex(16);
+    let hash = format!("{salt}:{}", sha256_hex(&format!("{salt}:{}", body.password)));
+    let _ = st.db.set_setting("auth_username", user);
+    let _ = st.db.set_setting("auth_password_hash", &hash);
+    let token = issue_token(&st.db, user);
+    (
+        StatusCode::OK,
+        Json(json!({ "token": token, "username": user })),
+    )
+}
+
+async fn auth_login(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AuthPayload>,
+) -> impl IntoResponse {
+    let ip = headers
+        .get("x-forwarded-for")
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("内网IP")
+        .to_string();
+
+    let stored_user = st
+        .db
+        .get_setting("auth_username")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let stored_hash = st
+        .db
+        .get_setting("auth_password_hash")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    let parts: Vec<&str> = stored_hash.split(':').collect();
+    if parts.len() != 2 || body.username.trim() != stored_user {
+        let _ = st.db.record_login(body.username.trim(), &ip, false);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "用户名或密码错误" })),
+        );
+    }
+    let candidate = sha256_hex(&format!("{}:{}", parts[0], body.password));
+    if candidate != parts[1] {
+        let _ = st.db.record_login(&stored_user, &ip, false);
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "用户名或密码错误" })),
+        );
+    }
+    let _ = st.db.record_login(&stored_user, &ip, true);
+    let token = issue_token(&st.db, &stored_user);
+    (
+        StatusCode::OK,
+        Json(json!({ "token": token, "username": stored_user })),
+    )
+}
+
+async fn auth_change_password(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<AuthPayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let user = body.username.trim();
+    if user.is_empty() || body.password.len() < 6 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "用户名不能为空，且密码长度至少 6 位" })),
+        )
+            .into_response();
+    }
+    let salt = random_hex(16);
+    let hash = format!("{salt}:{}", sha256_hex(&format!("{salt}:{}", body.password)));
+    let _ = st.db.set_setting("auth_username", user);
+    let _ = st.db.set_setting("auth_password_hash", &hash);
+    let token = issue_token(&st.db, user);
+    Json(json!({ "ok": true, "token": token, "username": user })).into_response()
+}
+
+async fn auth_login_logs(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    Json(st.db.list_login_logs(100).unwrap_or_default()).into_response()
+}
+
+async fn get_dashboard(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    match st.db.dashboard_stats() {
+        Ok(stats) => Json(stats).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_tasks(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    match st.db.list_tasks() {
+        Ok(tasks) => Json(tasks).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskPayload {
+    name: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_js")]
+    task_type: String,
+    plugin: Option<String>,
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    cron: String,
+    #[serde(default)]
+    jitter_secs: i64,
+    #[serde(default = "default_unit")]
+    jitter_unit: String,
+    #[serde(default = "default_timeout")]
+    timeout_secs: i64,
+    #[serde(default)]
+    labels: String,
+    #[serde(default)]
+    subscription_name: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_js() -> String {
+    "js".to_string()
+}
+fn default_unit() -> String {
+    "s".to_string()
+}
+fn default_timeout() -> i64 {
+    60
+}
+
+async fn create_task(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<TaskPayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    if let Err(e) = crate::scheduler::parse_cron(&body.cron) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    match st.db.upsert_task(
+        None,
+        &body.name,
+        body.enabled,
+        &body.task_type,
+        body.plugin.as_deref(),
+        body.command.as_deref(),
+        &body.args,
+        &body.cron,
+        body.jitter_secs,
+        &body.jitter_unit,
+        body.timeout_secs,
+        &body.labels,
+        body.subscription_name.as_deref(),
+    ) {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_task(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<TaskPayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    if let Err(e) = crate::scheduler::parse_cron(&body.cron) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+    match st.db.upsert_task(
+        Some(id),
+        &body.name,
+        body.enabled,
+        &body.task_type,
+        body.plugin.as_deref(),
+        body.command.as_deref(),
+        &body.args,
+        &body.cron,
+        body.jitter_secs,
+        &body.jitter_unit,
+        body.timeout_secs,
+        &body.labels,
+        body.subscription_name.as_deref(),
+    ) {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_task(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let _ = st.db.delete_task(id);
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct TogglePayload {
+    enabled: bool,
+}
+
+async fn toggle_task(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<TogglePayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let _ = st.db.set_task_enabled(id, body.enabled);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn run_task_now(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let Some(db_task) = st.db.get_task(id).ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "任务不存在" })),
+        )
+            .into_response();
+    };
+    let task_cfg = db_task.to_task_config();
+    let env_map = st.db.enabled_env_map().unwrap_or_default();
+    let started = Instant::now();
+    match execute_task(&task_cfg, &st.config.global, &st.store, &env_map).await {
+        Ok(results) => {
+            let dur_ms = started.elapsed().as_millis() as i64;
+            let all_ok = results.iter().all(|r| r.ok);
+            let (title, body) = format_notification(&db_task.name, &results);
+            let _ = st
+                .db
+                .record_run(Some(db_task.id), &db_task.name, all_ok, dur_ms, &title, &body);
+            let notify_cfg = st.db.get_notify_config(&st.config.notify);
+            Notifier::new(notify_cfg).send(&title, &body).await;
+            Json(json!({
+                "ok": all_ok,
+                "duration_ms": dur_ms,
+                "title": title,
+                "output": body
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            let dur_ms = started.elapsed().as_millis() as i64;
+            let msg = err.to_string();
+            let _ = st
+                .db
+                .record_run(Some(db_task.id), &db_task.name, false, dur_ms, "执行异常", &msg);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": msg })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn list_envs(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    Json(st.db.list_envs().unwrap_or_default()).into_response()
+}
+
+#[derive(Deserialize)]
+struct EnvPayload {
+    name: String,
+    value: String,
+    #[serde(default)]
+    remark: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+async fn create_env(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<EnvPayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    match st
+        .db
+        .upsert_env(None, body.name.trim(), &body.value, &body.remark, body.enabled)
+    {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_env(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<EnvPayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    match st.db.upsert_env(
+        Some(id),
+        body.name.trim(),
+        &body.value,
+        &body.remark,
+        body.enabled,
+    ) {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_env(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let _ = st.db.delete_env(id);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn list_subs(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    Json(st.db.list_subscriptions().unwrap_or_default()).into_response()
+}
+
+#[derive(Deserialize)]
+struct SubPayload {
+    name: String,
+    url: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_true")]
+    auto_add_cron: bool,
+    #[serde(default = "default_batch_size")]
+    batch_size: i64,
+    #[serde(default = "default_stagger_mins")]
+    stagger_mins: i64,
+}
+
+fn default_batch_size() -> i64 {
+    2
+}
+fn default_stagger_mins() -> i64 {
+    15
+}
+
+#[derive(Deserialize)]
+struct ManifestTaskEntry {
+    name: String,
+    url: String,
+    #[serde(default)]
+    plugin: Option<String>,
+    #[serde(default)]
+    cron: Option<String>,
+    #[serde(default)]
+    jitter_secs: Option<i64>,
+}
+
+/// Shift a 5-field cron expression (`min hour dom mon dow`) by `offset_mins` for batch staggering.
+fn stagger_cron(base_cron: &str, offset_mins: i64) -> String {
+    if offset_mins <= 0 {
+        return base_cron.to_string();
+    }
+    let parts: Vec<&str> = base_cron.split_whitespace().collect();
+    if parts.len() == 5 {
+        if let (Ok(m), Ok(h)) = (parts[0].parse::<i64>(), parts[1].parse::<i64>()) {
+            let total = (h * 60 + m + offset_mins).rem_euclid(24 * 60);
+            let nh = total / 60;
+            let nm = total % 60;
+            return format!("{nm} {nh} {} {} {}", parts[2], parts[3], parts[4]);
+        }
+    }
+    base_cron.to_string()
+}
+
+async fn create_sub(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<SubPayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    match st.db.upsert_subscription(
+        None,
+        body.name.trim(),
+        body.url.trim(),
+        body.enabled,
+        body.auto_add_cron,
+        body.batch_size,
+        body.stagger_mins,
+    ) {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn update_sub(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Json(body): Json<SubPayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    match st.db.upsert_subscription(
+        Some(id),
+        body.name.trim(),
+        body.url.trim(),
+        body.enabled,
+        body.auto_add_cron,
+        body.batch_size,
+        body.stagger_mins,
+    ) {
+        Ok(id) => Json(json!({ "id": id })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_sub(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let _ = st.db.delete_subscription(id);
+    Json(json!({ "ok": true })).into_response()
+}
+
+/// Extract `(owner, repo)` from GitHub or GitHub mirror URLs like `https://github.com/owner/repo(.git)`.
+fn parse_github_repo(url: &str) -> Option<(String, String)> {
+    let cleaned = url
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
+    if cleaned.ends_with(".js") || cleaned.ends_with(".json") {
+        return None;
+    }
+    let after_scheme = cleaned
+        .strip_prefix("https://")
+        .or_else(|| cleaned.strip_prefix("http://"))?;
+    let parts: Vec<&str> = after_scheme.split('/').collect();
+    if parts.len() == 3 && (parts[0].contains("github")) {
+        return Some((parts[1].to_string(), parts[2].to_string()));
+    }
+    None
+}
+
+async fn sync_sub(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let subs = st.db.list_subscriptions().unwrap_or_default();
+    let Some(sub) = subs.into_iter().find(|s| s.id == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "订阅不存在" })),
+        )
+            .into_response();
+    };
+
+    // 1. GitHub repository URL -> fetch all .js files under plugins/ (or root) and create staggered subtasks
+    if let Some((owner, repo)) = parse_github_repo(&sub.url) {
+        let client = reqwest::Client::builder()
+            .user_agent("checkin-hub-rs")
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let tree_url = format!("https://api.github.com/repos/{owner}/{repo}/git/trees/HEAD?recursive=1");
+        match client.get(&tree_url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    let paths: Vec<String> = v["tree"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|item| item["type"].as_str() == Some("blob"))
+                                .filter_map(|item| item["path"].as_str().map(|s| s.to_string()))
+                                .filter(|p| p.ends_with(".js"))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    let has_plugins_dir = paths.iter().any(|p| p.starts_with("plugins/"));
+                    let target_paths: Vec<String> = if has_plugins_dir {
+                        paths.into_iter().filter(|p| p.starts_with("plugins/")).collect()
+                    } else {
+                        paths
+                    };
+
+                    let mut downloaded = 0usize;
+                    let mut created_tasks = 0usize;
+                    for rel_path in target_paths {
+                        let raw_url = format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{rel_path}");
+                        if let Ok(file_resp) = client.get(&raw_url).send().await {
+                            if file_resp.status().is_success() {
+                                if let Ok(content) = file_resp.text().await {
+                                    let local_rel = rel_path.strip_prefix("plugins/").unwrap_or(&rel_path);
+                                    let dest = st.config.global.plugins_dir.join(&repo).join(local_rel);
+                                    if let Some(parent) = dest.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    if std::fs::write(&dest, &content).is_ok() {
+                                        downloaded += 1;
+                                        // Only top-level .js files with `export async function run` become scheduled subtasks
+                                        if sub.auto_add_cron
+                                            && !local_rel.contains('/')
+                                            && content.contains("function run")
+                                        {
+                                            let stem = local_rel.trim_end_matches(".js");
+                                            let plugin_name = format!("{repo}/{stem}");
+                                            let meta = plugin_mgr::parse_meta(&dest, plugin_name.clone());
+                                            let base_cron = meta.cron.unwrap_or_else(|| "0 8 * * *".to_string());
+                                            let batch_idx = (created_tasks as i64) / sub.batch_size.max(1);
+                                            let staggered = stagger_cron(&base_cron, batch_idx * sub.stagger_mins);
+                                            let _ = st.db.upsert_task(
+                                                None,
+                                                &meta.title,
+                                                true,
+                                                "js",
+                                                Some(&plugin_name),
+                                                None,
+                                                &[],
+                                                &staggered,
+                                                180,
+                                                "s",
+                                                60,
+                                                &sub.name,
+                                                Some(&sub.name),
+                                            );
+                                            created_tasks += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let status = format!("仓库同步成功: {downloaded} 个脚本，创建/更新 {created_tasks} 个子任务");
+                    let _ = st.db.update_subscription_sync(id, &status);
+                    return Json(json!({ "ok": true, "status": status })).into_response();
+                }
+            }
+            Ok(resp) => {
+                let status = format!("GitHub API 请求失败: HTTP {}", resp.status());
+                let _ = st.db.update_subscription_sync(id, &status);
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": status }))).into_response();
+            }
+            Err(err) => {
+                let status = format!("仓库拉取异常: {err}");
+                let _ = st.db.update_subscription_sync(id, &status);
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": status }))).into_response();
+            }
+        }
+    }
+
+    // If URL ends with .json, treat as a multi-task subscription manifest with batch staggering
+    if sub.url.ends_with(".json") {
+        let client = reqwest::Client::new();
+        match client.get(&sub.url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                match resp.json::<Vec<ManifestTaskEntry>>().await {
+                    Ok(entries) => {
+                        let mut synced = 0usize;
+                        for (idx, item) in entries.into_iter().enumerate() {
+                            let plugin_name = item.plugin.unwrap_or_else(|| item.name.clone());
+                            if let Ok(path) = plugin_mgr::add_plugin_from_url(
+                                &st.config.global.plugins_dir,
+                                &item.url,
+                                Some(&plugin_name),
+                            )
+                            .await
+                            {
+                                synced += 1;
+                                if sub.auto_add_cron {
+                                    let meta = plugin_mgr::parse_meta(&path, plugin_name.clone());
+                                    let base_cron = item
+                                        .cron
+                                        .or(meta.cron)
+                                        .unwrap_or_else(|| "0 8 * * *".to_string());
+                                    let batch_idx = (idx as i64) / sub.batch_size.max(1);
+                                    let staggered =
+                                        stagger_cron(&base_cron, batch_idx * sub.stagger_mins);
+                                    let _ = st.db.upsert_task(
+                                        None,
+                                        &item.name,
+                                        true,
+                                        "js",
+                                        Some(&plugin_name),
+                                        None,
+                                        &[],
+                                        &staggered,
+                                        item.jitter_secs.unwrap_or(180),
+                                        "s",
+                                        60,
+                                        &sub.name,
+                                        Some(&sub.name),
+                                    );
+                                }
+                            }
+                        }
+                        let status = format!("多任务同步成功 ({synced} 个脚本，已分批错峰)");
+                        let _ = st.db.update_subscription_sync(id, &status);
+                        return Json(json!({ "ok": true, "status": status })).into_response();
+                    }
+                    Err(err) => {
+                        let status = format!("清单 JSON 解析失败: {err}");
+                        let _ = st.db.update_subscription_sync(id, &status);
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({ "ok": false, "error": status })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            Ok(resp) => {
+                let status = format!("拉取失败: HTTP {}", resp.status());
+                let _ = st.db.update_subscription_sync(id, &status);
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": status })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                let status = format!("拉取异常: {err}");
+                let _ = st.db.update_subscription_sync(id, &status);
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": status })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    match plugin_mgr::add_plugin_from_url(&st.config.global.plugins_dir, &sub.url, Some(&sub.name))
+        .await
+    {
+        Ok(path) => {
+            if sub.auto_add_cron {
+                let meta = plugin_mgr::parse_meta(&path, sub.name.clone());
+                let cron = meta.cron.unwrap_or_else(|| "0 8 * * *".to_string());
+                let _ = st.db.upsert_task(
+                    None,
+                    &meta.title,
+                    true,
+                    "js",
+                    Some(&sub.name),
+                    None,
+                    &[],
+                    &cron,
+                    180,
+                    "s",
+                    60,
+                    &sub.name,
+                    Some(&sub.name),
+                );
+            }
+            let status = format!("同步成功 -> {}", path.display());
+            let _ = st.db.update_subscription_sync(id, &status);
+            Json(json!({ "ok": true, "status": status })).into_response()
+        }
+        Err(err) => {
+            let status = format!("同步失败: {err}");
+            let _ = st.db.update_subscription_sync(id, &status);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": status })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ScriptInfo {
+    name: String,
+    title: String,
+    cron: Option<String>,
+    fields: Vec<String>,
+}
+
+async fn list_scripts(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let list: Vec<ScriptInfo> = plugin_mgr::list_plugins(&st.config.global.plugins_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| ScriptInfo {
+            name: p.name,
+            title: p.title,
+            cron: p.cron,
+            fields: p.fields,
+        })
+        .collect();
+    Json(list).into_response()
+}
+
+fn sanitize_script_name(name: &str) -> Option<String> {
+    let trimmed = name.trim().trim_end_matches(".js");
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return None;
+    }
+    Some(format!("{trimmed}.js"))
+}
+
+async fn read_script(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let Some(filename) = sanitize_script_name(&name) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "非法文件名" }))).into_response();
+    };
+    let path = st.config.global.plugins_dir.join(&filename);
+    match std::fs::read_to_string(&path) {
+        Ok(content) => Json(json!({ "name": name, "content": content })).into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "脚本不存在" }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveScriptPayload {
+    name: String,
+    content: String,
+}
+
+async fn save_script(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<SaveScriptPayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let Some(filename) = sanitize_script_name(&body.name) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "非法文件名" }))).into_response();
+    };
+    let _ = std::fs::create_dir_all(&st.config.global.plugins_dir);
+    let path = st.config.global.plugins_dir.join(&filename);
+    match std::fs::write(&path, &body.content) {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_script(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let Some(filename) = sanitize_script_name(&name) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "非法文件名" }))).into_response();
+    };
+    let path = st.config.global.plugins_dir.join(&filename);
+    let _ = std::fs::remove_file(path);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn list_logs(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let task_name = q.get("task").map(|s| s.as_str()).filter(|s| !s.is_empty());
+    let limit = q
+        .get("limit")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(100)
+        .min(500);
+    Json(st.db.list_logs(task_name, limit).unwrap_or_default()).into_response()
+}
+
+async fn get_notify(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    Json(st.db.get_notify_config(&st.config.notify)).into_response()
+}
+
+async fn save_notify(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<NotifyConfig>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let json_str = serde_json::to_string(&body).unwrap_or_default();
+    let _ = st.db.set_setting("notify", &json_str);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn test_notify(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let cfg = st.db.get_notify_config(&st.config.notify);
+    Notifier::new(cfg)
+        .send("🔔 checkin-hub-rs 测试通知", "如果你看到这条消息，说明通知渠道配置成功！")
+        .await;
+    Json(json!({ "ok": true })).into_response()
+}

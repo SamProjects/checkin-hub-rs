@@ -1,0 +1,13 @@
+services:
+  checkin-hub-rs:
+    image: ghcr.io/samprojects/checkin-hub-rs:latest
+    container_name: checkin-hub-rs
+    restart: unless-stopped
+    ports:
+      - "5700:5700"
+    volumes:
+      - ./data:/app/data
+      - ./plugins:/app/plugins
+      - ./config.toml:/app/config.toml
+    environment:
+      - TZ=Asia/Shanghai

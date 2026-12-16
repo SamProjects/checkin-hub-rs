@@ -1,0 +1,760 @@
+use crate::config::{AppConfig, NotifyConfig, TaskConfig, TaskType};
+use anyhow::{Context, Result};
+use chrono::{Duration, Utc};
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbTask {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub task_type: String,
+    pub plugin: Option<String>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub cron: String,
+    pub jitter_secs: i64,
+    pub jitter_unit: String,
+    pub timeout_secs: i64,
+    pub labels: String,
+    pub subscription_name: Option<String>,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+    pub last_duration_ms: Option<i64>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbEnvVar {
+    pub id: i64,
+    pub name: String,
+    pub value: String,
+    pub remark: String,
+    pub enabled: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbSubscription {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub auto_add_cron: bool,
+    pub batch_size: i64,
+    pub stagger_mins: i64,
+    pub last_sync_at: Option<String>,
+    pub last_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbLoginLog {
+    pub id: i64,
+    pub username: String,
+    pub ip: String,
+    pub ok: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbRunLog {
+    pub id: i64,
+    pub task_id: Option<i64>,
+    pub task_name: String,
+    pub ok: bool,
+    pub duration_ms: i64,
+    pub summary: String,
+    pub output: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DashboardStats {
+    pub total_tasks: i64,
+    pub enabled_tasks: i64,
+    pub disabled_tasks: i64,
+    pub today_runs: i64,
+    pub today_success: i64,
+    pub today_failed: i64,
+    pub success_rate: f64,
+    pub avg_duration_ms: f64,
+    pub trend_7d: Vec<DailyTrend>,
+    pub top_duration: Vec<TopDurationItem>,
+    pub top_runs: Vec<TopRunsItem>,
+    pub label_stats: Vec<LabelStat>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DailyTrend {
+    pub date: String,
+    pub total: i64,
+    pub success: i64,
+    pub failed: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TopDurationItem {
+    pub task_name: String,
+    pub avg_ms: f64,
+    pub max_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TopRunsItem {
+    pub task_name: String,
+    pub count: i64,
+    pub avg_ms: f64,
+    pub success_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LabelStat {
+    pub label: String,
+    pub task_count: i64,
+    pub today_runs: i64,
+    pub success_rate: f64,
+    pub avg_ms: f64,
+}
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(data_dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(data_dir)
+            .with_context(|| format!("failed to create data dir: {}", data_dir.display()))?;
+        let db_path = data_dir.join("checkin.db");
+        let conn = Connection::open(&db_path)
+            .with_context(|| format!("failed to open sqlite db: {}", db_path.display()))?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                task_type TEXT NOT NULL DEFAULT 'js',
+                plugin TEXT,
+                command TEXT,
+                args_json TEXT NOT NULL DEFAULT '[]',
+                cron TEXT NOT NULL,
+                jitter_secs INTEGER NOT NULL DEFAULT 0,
+                timeout_secs INTEGER NOT NULL DEFAULT 60,
+                labels TEXT NOT NULL DEFAULT '未分类',
+                last_run_at TEXT,
+                last_status TEXT,
+                last_duration_ms INTEGER,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS env_vars (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                value TEXT NOT NULL,
+                remark TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS subscriptions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL UNIQUE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_sync_at TEXT,
+                last_status TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS run_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER,
+                task_name TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                summary TEXT NOT NULL,
+                output TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_run_logs_created ON run_logs(created_at);
+            CREATE INDEX IF NOT EXISTS idx_run_logs_task ON run_logs(task_name);
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS login_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                ip TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            ",
+        )?;
+
+        // Safe idempotent migrations for existing databases
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN jitter_unit TEXT NOT NULL DEFAULT 's'", []);
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN subscription_name TEXT", []);
+        let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN auto_add_cron INTEGER NOT NULL DEFAULT 1", []);
+        let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 2", []);
+        let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN stagger_mins INTEGER NOT NULL DEFAULT 15", []);
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Seed database from config.toml if tasks table is empty.
+    pub fn seed_from_config(&self, cfg: &AppConfig) -> Result<()> {
+        let count: i64 = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))?
+        };
+        if count == 0 {
+            for t in &cfg.tasks {
+                let _ = self.upsert_task(
+                    None,
+                    &t.name,
+                    t.enabled,
+                    match t.task_type {
+                        TaskType::Js => "js",
+                        TaskType::Exec => "exec",
+                    },
+                    t.plugin.as_deref(),
+                    t.command.as_deref(),
+                    &t.args,
+                    &t.cron,
+                    t.jitter_secs.unwrap_or(cfg.global.default_jitter_secs) as i64,
+                    "s",
+                    t.timeout_secs.unwrap_or(cfg.global.timeout_secs) as i64,
+                    "未分类",
+                    None,
+                );
+            }
+        }
+        if self.get_setting("notify")?.is_none() {
+            let json = serde_json::to_string(&cfg.notify)?;
+            self.set_setting("notify", &json)?;
+        }
+        Ok(())
+    }
+
+    pub fn list_tasks(&self) -> Result<Vec<DbTask>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, last_run_at, last_status, last_duration_ms, created_at
+             FROM tasks ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let args_json: String = r.get(6)?;
+            let args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
+            Ok(DbTask {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                enabled: r.get::<_, i64>(2)? != 0,
+                task_type: r.get(3)?,
+                plugin: r.get(4)?,
+                command: r.get(5)?,
+                args,
+                cron: r.get(7)?,
+                jitter_secs: r.get(8)?,
+                jitter_unit: r.get(9)?,
+                timeout_secs: r.get(10)?,
+                labels: r.get(11)?,
+                subscription_name: r.get(12)?,
+                last_run_at: r.get(13)?,
+                last_status: r.get(14)?,
+                last_duration_ms: r.get(15)?,
+                created_at: r.get(16)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn get_task(&self, id: i64) -> Result<Option<DbTask>> {
+        let tasks = self.list_tasks()?;
+        Ok(tasks.into_iter().find(|t| t.id == id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_task(
+        &self,
+        id: Option<i64>,
+        name: &str,
+        enabled: bool,
+        task_type: &str,
+        plugin: Option<&str>,
+        command: Option<&str>,
+        args: &[String],
+        cron: &str,
+        jitter_secs: i64,
+        jitter_unit: &str,
+        timeout_secs: i64,
+        labels: &str,
+        subscription_name: Option<&str>,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let args_json = serde_json::to_string(args)?;
+        let labels = if labels.trim().is_empty() {
+            "未分类"
+        } else {
+            labels.trim()
+        };
+        let unit = match jitter_unit {
+            "m" | "h" => jitter_unit,
+            _ => "s",
+        };
+        if let Some(id) = id {
+            conn.execute(
+                "UPDATE tasks SET name=?1, enabled=?2, task_type=?3, plugin=?4, command=?5, args_json=?6, cron=?7, jitter_secs=?8, jitter_unit=?9, timeout_secs=?10, labels=?11, subscription_name=?12 WHERE id=?13",
+                params![name, enabled as i64, task_type, plugin, command, args_json, cron, jitter_secs, unit, timeout_secs, labels, subscription_name, id],
+            )?;
+            Ok(id)
+        } else {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO tasks (name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT(name) DO UPDATE SET plugin=excluded.plugin, cron=excluded.cron, jitter_secs=excluded.jitter_secs, jitter_unit=excluded.jitter_unit, subscription_name=excluded.subscription_name",
+                params![name, enabled as i64, task_type, plugin, command, args_json, cron, jitter_secs, unit, timeout_secs, labels, subscription_name, now],
+            )?;
+            Ok(conn.last_insert_rowid())
+        }
+    }
+
+    pub fn set_task_enabled(&self, id: i64, enabled: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE tasks SET enabled = ?1 WHERE id = ?2",
+            params![enabled as i64, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_task(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn record_run(
+        &self,
+        task_id: Option<i64>,
+        task_name: &str,
+        ok: bool,
+        duration_ms: i64,
+        summary: &str,
+        output: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO run_logs (task_id, task_name, ok, duration_ms, summary, output, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![task_id, task_name, ok as i64, duration_ms, summary, output, now],
+        )?;
+        let status = if ok { "ok" } else { "fail" };
+        if let Some(tid) = task_id {
+            conn.execute(
+                "UPDATE tasks SET last_run_at=?1, last_status=?2, last_duration_ms=?3 WHERE id=?4",
+                params![now, status, duration_ms, tid],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE tasks SET last_run_at=?1, last_status=?2, last_duration_ms=?3 WHERE name=?4",
+                params![now, status, duration_ms, task_name],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_logs(&self, task_name: Option<&str>, limit: i64) -> Result<Vec<DbRunLog>> {
+        let conn = self.conn.lock().unwrap();
+        let mut logs = Vec::new();
+        if let Some(name) = task_name {
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, task_name, ok, duration_ms, summary, output, created_at
+                 FROM run_logs WHERE task_name = ?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![name, limit], map_log)?;
+            logs.extend(rows.filter_map(|r| r.ok()));
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, task_name, ok, duration_ms, summary, output, created_at
+                 FROM run_logs ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], map_log)?;
+            logs.extend(rows.filter_map(|r| r.ok()));
+        }
+        Ok(logs)
+    }
+
+    pub fn list_envs(&self) -> Result<Vec<DbEnvVar>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, value, remark, enabled, updated_at FROM env_vars ORDER BY name ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DbEnvVar {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                value: r.get(2)?,
+                remark: r.get(3)?,
+                enabled: r.get::<_, i64>(4)? != 0,
+                updated_at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Return enabled environment variables as a map (multiple entries with the same name are joined with `&`, matching Qinglong convention).
+    pub fn enabled_env_map(&self) -> Result<HashMap<String, String>> {
+        let envs = self.list_envs()?;
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for e in envs.into_iter().filter(|e| e.enabled) {
+            map.entry(e.name).or_default().push(e.value);
+        }
+        Ok(map
+            .into_iter()
+            .map(|(k, v)| (k, v.join("&")))
+            .collect())
+    }
+
+    pub fn upsert_env(
+        &self,
+        id: Option<i64>,
+        name: &str,
+        value: &str,
+        remark: &str,
+        enabled: bool,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        if let Some(id) = id {
+            conn.execute(
+                "UPDATE env_vars SET name=?1, value=?2, remark=?3, enabled=?4, updated_at=?5 WHERE id=?6",
+                params![name, value, remark, enabled as i64, now, id],
+            )?;
+            Ok(id)
+        } else {
+            conn.execute(
+                "INSERT INTO env_vars (name, value, remark, enabled, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, value, remark, enabled as i64, now],
+            )?;
+            Ok(conn.last_insert_rowid())
+        }
+    }
+
+    pub fn delete_env(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM env_vars WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_subscriptions(&self) -> Result<Vec<DbSubscription>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, url, enabled, auto_add_cron, batch_size, stagger_mins, last_sync_at, last_status FROM subscriptions ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(DbSubscription {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                url: r.get(2)?,
+                enabled: r.get::<_, i64>(3)? != 0,
+                auto_add_cron: r.get::<_, i64>(4)? != 0,
+                batch_size: r.get(5)?,
+                stagger_mins: r.get(6)?,
+                last_sync_at: r.get(7)?,
+                last_status: r.get(8)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_subscription(
+        &self,
+        id: Option<i64>,
+        name: &str,
+        url: &str,
+        enabled: bool,
+        auto_add_cron: bool,
+        batch_size: i64,
+        stagger_mins: i64,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let batch_size = batch_size.max(1);
+        let stagger_mins = stagger_mins.max(0);
+        if let Some(id) = id {
+            conn.execute(
+                "UPDATE subscriptions SET name=?1, url=?2, enabled=?3, auto_add_cron=?4, batch_size=?5, stagger_mins=?6 WHERE id=?7",
+                params![name, url, enabled as i64, auto_add_cron as i64, batch_size, stagger_mins, id],
+            )?;
+            Ok(id)
+        } else {
+            conn.execute(
+                "INSERT INTO subscriptions (name, url, enabled, auto_add_cron, batch_size, stagger_mins) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![name, url, enabled as i64, auto_add_cron as i64, batch_size, stagger_mins],
+            )?;
+            Ok(conn.last_insert_rowid())
+        }
+    }
+
+    pub fn record_login(&self, username: &str, ip: &str, ok: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO login_logs (username, ip, ok, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![username, ip, ok as i64, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_login_logs(&self, limit: i64) -> Result<Vec<DbLoginLog>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, username, ip, ok, created_at FROM login_logs ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(DbLoginLog {
+                id: r.get(0)?,
+                username: r.get(1)?,
+                ip: r.get(2)?,
+                ok: r.get::<_, i64>(3)? != 0,
+                created_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn update_subscription_sync(&self, id: i64, status: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE subscriptions SET last_sync_at=?1, last_status=?2 WHERE id=?3",
+            params![now, status, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_subscription(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM subscriptions WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_notify_config(&self, fallback: &NotifyConfig) -> NotifyConfig {
+        self.get_setting("notify")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| fallback.clone())
+    }
+
+    pub fn dashboard_stats(&self) -> Result<DashboardStats> {
+        let tasks = self.list_tasks()?;
+        let total_tasks = tasks.len() as i64;
+        let enabled_tasks = tasks.iter().filter(|t| t.enabled).count() as i64;
+        let disabled_tasks = total_tasks - enabled_tasks;
+
+        let conn = self.conn.lock().unwrap();
+        let today_prefix = Utc::now().format("%Y-%m-%d").to_string();
+
+        let (today_runs, today_success, avg_duration_ms): (i64, i64, f64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(ok), 0), COALESCE(AVG(duration_ms), 0.0)
+             FROM run_logs WHERE substr(created_at, 1, 10) = ?1",
+            params![today_prefix],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let today_failed = today_runs - today_success;
+        let success_rate = if today_runs > 0 {
+            (today_success as f64 / today_runs as f64) * 100.0
+        } else {
+            100.0
+        };
+
+        // 7-day trend
+        let mut trend_7d = Vec::with_capacity(7);
+        for days_ago in (0..7).rev() {
+            let day = (Utc::now() - Duration::days(days_ago))
+                .format("%Y-%m-%d")
+                .to_string();
+            let short = day[5..10].to_string();
+            let (total, success): (i64, i64) = conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(ok), 0) FROM run_logs WHERE substr(created_at, 1, 10) = ?1",
+                params![day],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            trend_7d.push(DailyTrend {
+                date: short,
+                total,
+                success,
+                failed: total - success,
+            });
+        }
+
+        // Top 5 duration today
+        let mut stmt = conn.prepare(
+            "SELECT task_name, AVG(duration_ms) as avg_ms, MAX(duration_ms) as max_ms
+             FROM run_logs WHERE substr(created_at, 1, 10) = ?1
+             GROUP BY task_name ORDER BY avg_ms DESC LIMIT 5",
+        )?;
+        let top_duration: Vec<TopDurationItem> = stmt
+            .query_map(params![today_prefix], |r| {
+                Ok(TopDurationItem {
+                    task_name: r.get(0)?,
+                    avg_ms: r.get(1)?,
+                    max_ms: r.get(2)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        // Top 5 runs today
+        let mut stmt = conn.prepare(
+            "SELECT task_name, COUNT(*) as cnt, AVG(duration_ms) as avg_ms, (CAST(SUM(ok) AS REAL) / COUNT(*)) * 100.0
+             FROM run_logs WHERE substr(created_at, 1, 10) = ?1
+             GROUP BY task_name ORDER BY cnt DESC LIMIT 5",
+        )?;
+        let top_runs: Vec<TopRunsItem> = stmt
+            .query_map(params![today_prefix], |r| {
+                Ok(TopRunsItem {
+                    task_name: r.get(0)?,
+                    count: r.get(1)?,
+                    avg_ms: r.get(2)?,
+                    success_rate: r.get(3)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        // Label stats
+        let mut label_map: HashMap<String, Vec<String>> = HashMap::new();
+        for t in &tasks {
+            let lbl = if t.labels.trim().is_empty() {
+                "未分类".to_string()
+            } else {
+                t.labels.clone()
+            };
+            label_map.entry(lbl).or_default().push(t.name.clone());
+        }
+        let mut label_stats = Vec::new();
+        for (label, names) in label_map {
+            let task_count = names.len() as i64;
+            let mut runs_sum = 0i64;
+            let mut ok_sum = 0i64;
+            let mut dur_sum = 0.0f64;
+            for name in &names {
+                if let Ok((c, o, d)) = conn.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(ok), 0), COALESCE(SUM(duration_ms), 0.0)
+                     FROM run_logs WHERE task_name = ?1 AND substr(created_at, 1, 10) = ?2",
+                    params![name, today_prefix],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?)),
+                ) {
+                    runs_sum += c;
+                    ok_sum += o;
+                    dur_sum += d;
+                }
+            }
+            label_stats.push(LabelStat {
+                label,
+                task_count,
+                today_runs: runs_sum,
+                success_rate: if runs_sum > 0 {
+                    (ok_sum as f64 / runs_sum as f64) * 100.0
+                } else {
+                    100.0
+                },
+                avg_ms: if runs_sum > 0 {
+                    dur_sum / runs_sum as f64
+                } else {
+                    0.0
+                },
+            });
+        }
+        label_stats.sort_by(|a, b| b.task_count.cmp(&a.task_count));
+
+        Ok(DashboardStats {
+            total_tasks,
+            enabled_tasks,
+            disabled_tasks,
+            today_runs,
+            today_success,
+            today_failed,
+            success_rate,
+            avg_duration_ms,
+            trend_7d,
+            top_duration,
+            top_runs,
+            label_stats,
+        })
+    }
+}
+
+impl DbTask {
+    pub fn to_task_config(&self) -> TaskConfig {
+        TaskConfig {
+            name: self.name.clone(),
+            enabled: self.enabled,
+            task_type: if self.task_type == "exec" {
+                TaskType::Exec
+            } else {
+                TaskType::Js
+            },
+            plugin: self.plugin.clone(),
+            command: self.command.clone(),
+            args: self.args.clone(),
+            workdir: None,
+            cron: self.cron.clone(),
+            jitter_secs: Some(self.jitter_secs.max(0) as u64),
+            timeout_secs: Some(self.timeout_secs.max(1) as u64),
+            accounts: Vec::new(),
+            env: HashMap::new(),
+        }
+    }
+}
+
+fn map_log(r: &rusqlite::Row<'_>) -> rusqlite::Result<DbRunLog> {
+    Ok(DbRunLog {
+        id: r.get(0)?,
+        task_id: r.get(1)?,
+        task_name: r.get(2)?,
+        ok: r.get::<_, i64>(3)? != 0,
+        duration_ms: r.get(4)?,
+        summary: r.get(5)?,
+        output: r.get(6)?,
+        created_at: r.get(7)?,
+    })
+}

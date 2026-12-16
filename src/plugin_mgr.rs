@@ -1,0 +1,133 @@
+use anyhow::{anyhow, Context, Result};
+use reqwest::Client;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct PluginMeta {
+    pub name: String,
+    pub title: String,
+    pub cron: Option<String>,
+    pub fields: Vec<String>,
+    pub path: PathBuf,
+}
+
+/// Recursively scan `plugins_dir` (and its repo subfolders) for runnable `*.js` plugins.
+pub fn list_plugins(plugins_dir: &Path) -> Result<Vec<PluginMeta>> {
+    let mut plugins = Vec::new();
+    if !plugins_dir.exists() {
+        return Ok(plugins);
+    }
+    collect_plugins(plugins_dir, plugins_dir, &mut plugins)?;
+    plugins.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(plugins)
+}
+
+fn collect_plugins(root: &Path, dir: &Path, out: &mut Vec<PluginMeta>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_plugins(root, &path, out)?;
+        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("js") {
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            if !content.contains("function run") {
+                continue;
+            }
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let rel_name = rel
+                .with_extension("")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut meta = parse_meta(&path, rel_name.clone());
+            meta.name = rel_name;
+            out.push(meta);
+        }
+    }
+    Ok(())
+}
+
+/// Parse `@name`, `@title`, `@cron`, `@fields` from header comments of a JS plugin.
+pub fn parse_meta(path: &Path, fallback_name: String) -> PluginMeta {
+    let content = std::fs::read_to_string(path).unwrap_or_default();
+    let mut name = fallback_name.clone();
+    let mut title = fallback_name;
+    let mut cron = None;
+    let mut fields = Vec::new();
+
+    for line in content.lines().take(30) {
+        let trimmed = line.trim().trim_start_matches("//").trim_start_matches('*').trim();
+        if let Some(rest) = trimmed.strip_prefix("@name") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                name = v.to_string();
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("@title") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                title = v.to_string();
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("@cron") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                cron = Some(v.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("@fields") {
+            fields = rest
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+
+    PluginMeta {
+        name,
+        title,
+        cron,
+        fields,
+        path: path.to_path_buf(),
+    }
+}
+
+/// Download a single `.js` plugin from a URL (e.g. GitHub raw URL) into `plugins_dir`.
+pub async fn add_plugin_from_url(
+    plugins_dir: &Path,
+    url: &str,
+    custom_name: Option<&str>,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(plugins_dir)
+        .with_context(|| format!("failed to create plugins dir: {}", plugins_dir.display()))?;
+
+    let client = Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("failed to download plugin from {url}"))?;
+    if !resp.status().is_success() {
+        return Err(anyhow!("download failed with HTTP {}", resp.status()));
+    }
+    let body = resp.text().await?;
+
+    let filename = if let Some(name) = custom_name {
+        if name.ends_with(".js") {
+            name.to_string()
+        } else {
+            format!("{name}.js")
+        }
+    } else {
+        url.split('/')
+            .last()
+            .and_then(|s| s.split('?').next())
+            .filter(|s| s.ends_with(".js"))
+            .map(|s| s.to_string())
+            .ok_or_else(|| anyhow!("could not infer .js filename from URL; pass --name <name>"))?
+    };
+
+    let dest = plugins_dir.join(&filename);
+    std::fs::write(&dest, body)
+        .with_context(|| format!("failed to write plugin file: {}", dest.display()))?;
+    Ok(dest)
+}

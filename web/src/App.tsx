@@ -1,0 +1,784 @@
+import React, { useEffect, useState } from "react";
+import {
+  LayoutDashboard,
+  Clock,
+  Rss,
+  KeyRound,
+  FileCode2,
+  ScrollText,
+  Settings,
+  LogOut,
+  Play,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Pencil,
+  Eye,
+  EyeOff,
+  CheckCircle2,
+  XCircle,
+  Zap,
+  Timer,
+  PauseCircle,
+  Bell,
+  Shield,
+  Save,
+  Send,
+  Layers,
+} from "lucide-react";
+import { api, applyTheme, fmtJitter, fmtMs, TOKEN_KEY } from "./api";
+import { Modal } from "./Modal";
+
+type TabKey = "dashboard" | "tasks" | "subs" | "envs" | "scripts" | "logs" | "settings";
+type SettingTab = "notify" | "security" | "loginlogs" | "appearance";
+
+export default function App() {
+  const [auth, setAuth] = useState<{ initialized: boolean; authenticated: boolean; username: string; version: string } | null>(null);
+  const [authUser, setAuthUser] = useState("admin");
+  const [authPass, setAuthPass] = useState("");
+  const [tab, setTab] = useState<TabKey>("dashboard");
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+
+  const [dashboard, setDashboard] = useState<any>(null);
+  const [tasks, setTasks] = useState<any[]>([]);
+  const [taskSearch, setTaskSearch] = useState("");
+  const [subs, setSubs] = useState<any[]>([]);
+  const [envs, setEnvs] = useState<any[]>([]);
+  const [revealedEnvs, setRevealedEnvs] = useState<Record<number, boolean>>({});
+  const [scripts, setScripts] = useState<any[]>([]);
+  const [activeScript, setActiveScript] = useState<{ name: string; content: string }>({ name: "", content: "" });
+  const [logs, setLogs] = useState<any[]>([]);
+  const [loginLogs, setLoginLogs] = useState<any[]>([]);
+  const [settingTab, setSettingTab] = useState<SettingTab>("notify");
+  const [theme, setTheme] = useState(localStorage.getItem("checkin_theme") || "system");
+
+  // Modals
+  const [taskModal, setTaskModal] = useState<any | null>(null);
+  const [envModal, setEnvModal] = useState<any | null>(null);
+  const [subModal, setSubModal] = useState(false);
+  const [logModal, setLogModal] = useState<{ title: string; body: string } | null>(null);
+
+  // Forms
+  const [subForm, setSubForm] = useState({ name: "", url: "", batch_size: 2, stagger_mins: 15 });
+  const [pwdForm, setPwdForm] = useState({ username: "admin", password: "" });
+  const [notifyForm, setNotifyForm] = useState<Record<string, string>>({});
+
+  const toast = (msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => setToastMsg(prev => (prev === msg ? null : prev)), 2600);
+  };
+
+  const boot = async () => {
+    const st = await api("/api/auth/status");
+    setAuth({
+      initialized: st.initialized,
+      authenticated: st.authenticated,
+      username: st.username || "admin",
+      version: st.version || "0.1.0",
+    });
+    if (st.authenticated) {
+      setPwdForm(f => ({ ...f, username: st.username || "admin" }));
+      loadDashboard();
+    }
+  };
+
+  useEffect(() => { boot(); }, []);
+
+  const loadDashboard = async () => setDashboard(await api("/api/dashboard"));
+  const loadTasks = async () => setTasks(await api("/api/tasks"));
+  const loadSubs = async () => setSubs(await api("/api/subscriptions"));
+  const loadEnvs = async () => setEnvs(await api("/api/envs"));
+  const loadScripts = async () => setScripts(await api("/api/scripts"));
+  const loadLogs = async () => setLogs(await api("/api/logs?limit=100"));
+  const loadLoginLogs = async () => setLoginLogs(await api("/api/auth/logs"));
+
+  const loadNotify = async () => {
+    const n = await api("/api/notify");
+    setNotifyForm({
+      bark_url: n.bark?.url || "",
+      bark_group: n.bark?.group || "",
+      sc_key: n.serverchan?.send_key || "",
+      fs_url: n.feishu?.webhook_url || "",
+      wecom_url: n.wecom?.webhook_url || "",
+      wecom_am: n.wecom_app ? [n.wecom_app.corpid, n.wecom_app.corpsecret, n.wecom_app.touser, n.wecom_app.agentid].join(",") : "",
+      ding_url: n.dingtalk?.webhook_url || "",
+      ding_secret: n.dingtalk?.secret || "",
+      tg_token: n.telegram?.bot_token || "",
+      tg_chat: n.telegram?.chat_id || "",
+      tg_base: n.telegram?.api_base || "",
+      pp_token: n.pushplus?.token || "",
+      wx_token: n.wxpusher?.app_token || "",
+      wx_uids: n.wxpusher?.uids || "",
+      gotify_url: n.gotify?.url || "",
+      gotify_token: n.gotify?.token || "",
+      ntfy_url: n.ntfy?.url || "",
+      ntfy_topic: n.ntfy?.topic || "",
+      deer_key: n.pushdeer?.key || "",
+      pushme_key: n.pushme?.key || "",
+      webhook_url: n.webhook?.url || "",
+    });
+  };
+
+  const switchTab = (next: TabKey) => {
+    setTab(next);
+    if (next === "dashboard") loadDashboard();
+    if (next === "tasks") loadTasks();
+    if (next === "subs") loadSubs();
+    if (next === "envs") loadEnvs();
+    if (next === "scripts") loadScripts();
+    if (next === "logs") loadLogs();
+    if (next === "settings") { loadNotify(); loadLoginLogs(); }
+  };
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const endpoint = auth?.initialized ? "/api/auth/login" : "/api/auth/setup";
+      const res = await api(endpoint, { method: "POST", body: JSON.stringify({ username: authUser, password: authPass }) });
+      localStorage.setItem(TOKEN_KEY, res.token);
+      setAuthPass("");
+      toast(auth?.initialized ? "登录成功" : "管理员初始化完成");
+      boot();
+    } catch (err: any) { toast(err.message); }
+  };
+
+  const logout = () => {
+    localStorage.removeItem(TOKEN_KEY);
+    setAuth(a => a ? { ...a, authenticated: false } : null);
+  };
+
+  if (!auth) return null;
+
+  if (!auth.authenticated) {
+    return (
+      <div className="auth-shell">
+        <div className="auth-card">
+          <div className="auth-logo"><Zap size={22} /></div>
+          <h1>{auth.initialized ? "管理员登录" : "初始化管理员账号"}</h1>
+          <p>{auth.initialized ? "登录 checkin-hub-rs 管理签到任务与环境变量" : "首次启动请设置管理员密码（至少 6 位）以保护 Cookie 与配置安全"}</p>
+          <form onSubmit={handleAuthSubmit}>
+            <div className="field">
+              <label>用户名</label>
+              <input type="text" value={authUser} onChange={e => setAuthUser(e.target.value)} required autoComplete="username" />
+            </div>
+            <div className="field">
+              <label>密码</label>
+              <input type="password" value={authPass} onChange={e => setAuthPass(e.target.value)} required minLength={6} autoComplete="current-password" />
+            </div>
+            <button type="submit" className="btn primary" style={{ width: "100%" }}>
+              {auth.initialized ? "登录控制台" : "完成初始化"}
+            </button>
+          </form>
+        </div>
+        {toastMsg && <div className="toast">{toastMsg}</div>}
+      </div>
+    );
+  }
+
+  const navItems: { key: TabKey; label: string; icon: React.ReactNode }[] = [
+    { key: "dashboard", label: "仪表盘", icon: <LayoutDashboard size={17} /> },
+    { key: "tasks", label: "定时任务", icon: <Clock size={17} /> },
+    { key: "subs", label: "订阅管理", icon: <Rss size={17} /> },
+    { key: "envs", label: "环境变量", icon: <KeyRound size={17} /> },
+    { key: "scripts", label: "脚本管理", icon: <FileCode2 size={17} /> },
+    { key: "logs", label: "日志管理", icon: <ScrollText size={17} /> },
+    { key: "settings", label: "通知与设置", icon: <Settings size={17} /> },
+  ];
+
+  const openTaskForm = (t?: any) => {
+    const unit = t?.jitter_unit || "s";
+    const mult = unit === "h" ? 3600 : unit === "m" ? 60 : 1;
+    setTaskModal({
+      id: t?.id || null,
+      name: t?.name || "",
+      task_type: t?.task_type || "js",
+      plugin: t?.plugin || "",
+      command: t?.command || "",
+      cron: t?.cron || "15 8 * * *",
+      labels: t?.labels || "未分类",
+      subscription_name: t?.subscription_name || "",
+      jitter_val: t ? Math.round((t.jitter_secs || 0) / mult) : 120,
+      jitter_unit: unit,
+    });
+  };
+
+  const saveTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const mult = taskModal.jitter_unit === "h" ? 3600 : taskModal.jitter_unit === "m" ? 60 : 1;
+    const payload = {
+      name: taskModal.name.trim(),
+      task_type: taskModal.task_type,
+      plugin: taskModal.plugin.trim() || null,
+      command: taskModal.command.trim() || null,
+      cron: taskModal.cron.trim(),
+      labels: taskModal.labels.trim() || "未分类",
+      subscription_name: taskModal.subscription_name.trim() || null,
+      jitter_secs: (Number(taskModal.jitter_val) || 0) * mult,
+      jitter_unit: taskModal.jitter_unit,
+    };
+    try {
+      await api(taskModal.id ? `/api/tasks/${taskModal.id}` : "/api/tasks", {
+        method: taskModal.id ? "PUT" : "POST",
+        body: JSON.stringify(payload),
+      });
+      setTaskModal(null);
+      toast("任务已保存");
+      loadTasks();
+    } catch (err: any) { toast(err.message); }
+  };
+
+  const runTask = async (id: number) => {
+    toast("正在执行任务...");
+    try {
+      const res = await api(`/api/tasks/${id}/run`, { method: "POST" });
+      setLogModal({ title: `${res.title} (${fmtMs(res.duration_ms)})`, body: res.output || "(无输出)" });
+      loadTasks();
+    } catch (err: any) { toast(err.message); }
+  };
+
+  const saveEnv = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await api(envModal.id ? `/api/envs/${envModal.id}` : "/api/envs", {
+        method: envModal.id ? "PUT" : "POST",
+        body: JSON.stringify({ name: envModal.name.trim(), value: envModal.value, remark: envModal.remark.trim(), enabled: true }),
+      });
+      setEnvModal(null);
+      toast("环境变量已保存");
+      loadEnvs();
+    } catch (err: any) { toast(err.message); }
+  };
+
+  const saveNotify = async () => {
+    const v = (k: string) => (notifyForm[k] || "").trim();
+    const am = v("wecom_am").split(",").map(s => s.trim());
+    const payload = {
+      bark: v("bark_url") ? { enabled: true, url: v("bark_url"), group: v("bark_group") || null } : null,
+      serverchan: v("sc_key") ? { enabled: true, send_key: v("sc_key") } : null,
+      feishu: v("fs_url") ? { enabled: true, webhook_url: v("fs_url") } : null,
+      wecom: v("wecom_url") ? { enabled: true, webhook_url: v("wecom_url") } : null,
+      wecom_app: am.length >= 4 && am[0] && am[1] ? { enabled: true, corpid: am[0], corpsecret: am[1], touser: am[2] || "@all", agentid: am[3] } : null,
+      dingtalk: v("ding_url") ? { enabled: true, webhook_url: v("ding_url"), secret: v("ding_secret") || null } : null,
+      telegram: v("tg_token") && v("tg_chat") ? { enabled: true, bot_token: v("tg_token"), chat_id: v("tg_chat"), api_base: v("tg_base") || null } : null,
+      pushplus: v("pp_token") ? { enabled: true, token: v("pp_token") } : null,
+      wxpusher: v("wx_token") ? { enabled: true, app_token: v("wx_token"), uids: v("wx_uids") || null } : null,
+      gotify: v("gotify_url") && v("gotify_token") ? { enabled: true, url: v("gotify_url"), token: v("gotify_token") } : null,
+      ntfy: v("ntfy_url") && v("ntfy_topic") ? { enabled: true, url: v("ntfy_url"), topic: v("ntfy_topic") } : null,
+      pushdeer: v("deer_key") ? { enabled: true, key: v("deer_key") } : null,
+      pushme: v("pushme_key") ? { enabled: true, key: v("pushme_key") } : null,
+      webhook: v("webhook_url") ? { enabled: true, url: v("webhook_url") } : null,
+    };
+    await api("/api/notify", { method: "PUT", body: JSON.stringify(payload) });
+    toast("通知配置已保存");
+  };
+
+  return (
+    <div className="layout">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-mark"><Zap size={18} /></div>
+          <div>
+            <div className="brand-name">checkin-hub-rs</div>
+            <div className="brand-ver">v{auth.version} · Rust</div>
+          </div>
+        </div>
+        <nav className="nav-list">
+          {navItems.map(item => (
+            <button key={item.key} className={`nav-btn ${tab === item.key ? "active" : ""}`} onClick={() => switchTab(item.key)}>
+              {item.icon}
+              <span>{item.label}</span>
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-foot">
+          <div className="user-chip">
+            <div className="avatar">{auth.username.slice(0, 1).toUpperCase()}</div>
+            <span>{auth.username}</span>
+          </div>
+          <button className="btn sm icon-only" onClick={logout} title="退出登录"><LogOut size={15} /></button>
+        </div>
+      </aside>
+
+      <main className="content">
+        {/* Dashboard */}
+        {tab === "dashboard" && dashboard && (
+          <>
+            <div className="page-header">
+              <div>
+                <h1>仪表盘</h1>
+                <div className="page-sub">签到任务运行概览与近 7 日执行趋势</div>
+              </div>
+              <button className="btn sm" onClick={loadDashboard}><RefreshCw size={14} /> 刷新</button>
+            </div>
+            <div className="kpi-grid">
+              <KpiCard label="总任务" value={dashboard.total_tasks} icon={<Layers size={17} />} />
+              <KpiCard label="已启用" value={dashboard.enabled_tasks} icon={<CheckCircle2 size={17} />} tone="accent" />
+              <KpiCard label="今日执行" value={dashboard.today_runs} icon={<Zap size={17} />} tone="accent" />
+              <KpiCard label="成功率" value={`${dashboard.success_rate.toFixed(1)}%`} icon={<CheckCircle2 size={17} />} tone="success" />
+              <KpiCard label="今日成功" value={dashboard.today_success} icon={<CheckCircle2 size={17} />} tone="success" />
+              <KpiCard label="今日失败" value={dashboard.today_failed} icon={<XCircle size={17} />} tone={dashboard.today_failed > 0 ? "danger" : undefined} />
+              <KpiCard label="平均耗时" value={fmtMs(dashboard.avg_duration_ms)} icon={<Timer size={17} />} />
+              <KpiCard label="已禁用" value={dashboard.disabled_tasks} icon={<PauseCircle size={17} />} />
+            </div>
+
+            <div className="card" style={{ marginBottom: 18 }}>
+              <div className="card-header"><h3 className="card-title">近 7 日执行趋势</h3></div>
+              <TrendChart points={dashboard.trend_7d} />
+            </div>
+
+            <div className="grid-2">
+              <div className="card">
+                <div className="card-header"><h3 className="card-title">今日耗时 Top 5</h3></div>
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>#</th><th>定时任务</th><th>平均耗时</th><th>最长单次</th></tr></thead>
+                    <tbody>
+                      {dashboard.top_duration.length ? dashboard.top_duration.map((r: any, i: number) => (
+                        <tr key={i}><td>{i + 1}</td><td><strong>{r.task_name}</strong></td><td className="mono">{fmtMs(r.avg_ms)}</td><td className="mono">{fmtMs(r.max_ms)}</td></tr>
+                      )) : <tr><td colSpan={4} style={{ color: "var(--muted)", textAlign: "center" }}>今日暂无执行记录</td></tr>}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              <div className="card">
+                <div className="card-header"><h3 className="card-title">今日执行次数 Top 5</h3></div>
+                <div className="table-wrap">
+                  <table>
+                    <thead><tr><th>#</th><th>定时任务</th><th>次数</th><th>平均耗时</th><th>成功率</th></tr></thead>
+                    <tbody>
+                      {dashboard.top_runs.length ? dashboard.top_runs.map((r: any, i: number) => (
+                        <tr key={i}><td>{i + 1}</td><td><strong>{r.task_name}</strong></td><td>{r.count}</td><td className="mono">{fmtMs(r.avg_ms)}</td><td><span className="badge ok">{r.success_rate.toFixed(1)}%</span></td></tr>
+                      )) : <tr><td colSpan={5} style={{ color: "var(--muted)", textAlign: "center" }}>今日暂无执行记录</td></tr>}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-header"><h3 className="card-title">标签统计</h3></div>
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>标签</th><th>任务数</th><th>今日执行</th><th>成功率</th><th>平均耗时</th></tr></thead>
+                  <tbody>
+                    {dashboard.label_stats.map((r: any) => (
+                      <tr key={r.label}><td><span className="badge neutral">{r.label}</span></td><td>{r.task_count}</td><td>{r.today_runs}</td><td>{r.success_rate.toFixed(1)}%</td><td className="mono">{fmtMs(r.avg_ms)}</td></tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* Tasks */}
+        {tab === "tasks" && (
+          <>
+            <div className="page-header">
+              <div><h1>定时任务</h1><div className="page-sub">支持 QuickJS 插件与外部程序，可配置防风控随机浮动时间</div></div>
+              <div className="toolbar">
+                <input type="text" placeholder="搜索任务..." value={taskSearch} onChange={e => setTaskSearch(e.target.value)} style={{ width: 200 }} />
+                <button className="btn primary" onClick={() => openTaskForm()}><Plus size={15} /> 新建任务</button>
+              </div>
+            </div>
+            <div className="card table-wrap">
+              <table>
+                <thead><tr><th>名称</th><th>脚本 / 命令</th><th>Cron</th><th>随机浮动</th><th>关联订阅</th><th>状态</th><th>最近执行</th><th>操作</th></tr></thead>
+                <tbody>
+                  {tasks.filter(t => t.name.toLowerCase().includes(taskSearch.toLowerCase())).map(t => (
+                    <tr key={t.id}>
+                      <td><strong>{t.name}</strong></td>
+                      <td className="mono">{t.task_type === "js" ? (t.plugin || "-") : (t.command || "-")}</td>
+                      <td className="mono">{t.cron}</td>
+                      <td><span className="badge neutral mono">{fmtJitter(t.jitter_secs, t.jitter_unit)}</span></td>
+                      <td>{t.subscription_name ? <span className="badge accent">{t.subscription_name}</span> : "-"}</td>
+                      <td><span className={`badge ${t.enabled ? "ok" : "neutral"}`}>{t.enabled ? "已启用" : "已禁用"}</span></td>
+                      <td className="mono">{t.last_status ? <><span className={`badge ${t.last_status === "ok" ? "ok" : "fail"}`}>{t.last_status}</span> {fmtMs(t.last_duration_ms)}</> : "-"}</td>
+                      <td style={{ display: "flex", gap: 6 }}>
+                        <button className="btn sm primary" onClick={() => runTask(t.id)}><Play size={12} /> 运行</button>
+                        <button className="btn sm" onClick={async () => { await api(`/api/tasks/${t.id}/toggle`, { method: "POST", body: JSON.stringify({ enabled: !t.enabled }) }); loadTasks(); }}>{t.enabled ? "禁用" : "启用"}</button>
+                        <button className="btn sm icon-only" onClick={() => openTaskForm(t)} title="编辑"><Pencil size={13} /></button>
+                        <button className="btn sm icon-only danger" onClick={async () => { if (confirm("确认删除？")) { await api(`/api/tasks/${t.id}`, { method: "DELETE" }); loadTasks(); } }} title="删除"><Trash2 size={13} /></button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+
+        {/* Subscriptions */}
+        {tab === "subs" && (
+          <>
+            <div className="page-header">
+              <div><h1>订阅管理</h1><div className="page-sub">支持单脚本 .js 或多任务清单 .json，自动按批次错峰创建定时任务</div></div>
+              <button className="btn primary" onClick={() => setSubModal(true)}><Plus size={15} /> 添加订阅</button>
+            </div>
+            <div className="card table-wrap">
+              <table>
+                <thead><tr><th>订阅名</th><th>脚本 / 清单 URL</th><th>分批错峰</th><th>上次同步</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody>
+                  {subs.length ? subs.map(s => (
+                    <tr key={s.id}>
+                      <td><strong>{s.name}</strong></td>
+                      <td className="mono" style={{ maxWidth: 340, overflow: "hidden", textOverflow: "ellipsis" }}>{s.url}</td>
+                      <td><span className="badge accent mono">每 {s.batch_size} 个错峰 {s.stagger_mins}m</span></td>
+                      <td className="mono">{s.last_sync_at ? s.last_sync_at.slice(0, 19).replace("T", " ") : "-"}</td>
+                      <td>{s.last_status || "-"}</td>
+                      <td style={{ display: "flex", gap: 6 }}>
+                        <button className="btn sm primary" onClick={async () => { toast("正在同步..."); const r = await api(`/api/subscriptions/${s.id}/sync`, { method: "POST" }); toast(r.status); loadSubs(); }}><RefreshCw size={12} /> 同步</button>
+                        <button className="btn sm icon-only" onClick={() => { setSubForm({ id: s.id, name: s.name, url: s.url, batch_size: s.batch_size, stagger_mins: s.stagger_mins } as any); setSubModal(true); }} title="编辑"><Pencil size={13} /></button>
+                        <button className="btn sm danger icon-only" onClick={async () => { await api(`/api/subscriptions/${s.id}`, { method: "DELETE" }); loadSubs(); }}><Trash2 size={13} /></button>
+                      </td>
+                    </tr>
+                  )) : <tr><td colSpan={6} style={{ color: "var(--muted)", textAlign: "center" }}>暂无订阅</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+
+        {/* Env Vars */}
+        {tab === "envs" && (
+          <>
+            <div className="page-header">
+              <div><h1>环境变量</h1><div className="page-sub">注入到 QuickJS (ctx.env / process.env) 与外部进程，敏感值默认脱敏</div></div>
+              <button className="btn primary" onClick={() => setEnvModal({ id: null, name: "", value: "", remark: "" })}><Plus size={15} /> 新建变量</button>
+            </div>
+            <div className="card table-wrap">
+              <table>
+                <thead><tr><th>变量名</th><th>值</th><th>备注</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody>
+                  {envs.length ? envs.map(e => (
+                    <tr key={e.id}>
+                      <td className="mono"><strong>{e.name}</strong></td>
+                      <td className="mono" style={{ maxWidth: 340, overflow: "hidden", textOverflow: "ellipsis" }}>{revealedEnvs[e.id] ? e.value : "••••••••••••"}</td>
+                      <td>{e.remark || "-"}</td>
+                      <td><span className={`badge ${e.enabled ? "ok" : "neutral"}`}>{e.enabled ? "已启用" : "已禁用"}</span></td>
+                      <td style={{ display: "flex", gap: 6 }}>
+                        <button className="btn sm icon-only" onClick={() => setRevealedEnvs(r => ({ ...r, [e.id]: !r[e.id] }))} title="显示/隐藏">{revealedEnvs[e.id] ? <EyeOff size={13} /> : <Eye size={13} />}</button>
+                        <button className="btn sm icon-only" onClick={() => setEnvModal({ id: e.id, name: e.name, value: e.value, remark: e.remark })}><Pencil size={13} /></button>
+                        <button className="btn sm danger icon-only" onClick={async () => { if (confirm("确认删除？")) { await api(`/api/envs/${e.id}`, { method: "DELETE" }); loadEnvs(); } }}><Trash2 size={13} /></button>
+                      </td>
+                    </tr>
+                  )) : <tr><td colSpan={5} style={{ color: "var(--muted)", textAlign: "center" }}>暂无环境变量</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+
+        {/* Scripts */}
+        {tab === "scripts" && (
+          <>
+            <div className="page-header">
+              <div><h1>脚本管理</h1><div className="page-sub">在线编辑 plugins/ 下的 QuickJS 插件，保存后热生效</div></div>
+              <button className="btn primary" onClick={() => setActiveScript({ name: "", content: `// @name    demo\n// @title   自定义签到\n// @cron    0 8 * * *\n\nexport async function run(ctx) {\n  return { ok: true, summary: "签到成功" };\n}\n` })}><Plus size={15} /> 新建脚本</button>
+            </div>
+            <div className="split-pane">
+              <div className="card">
+                {scripts.map(s => (
+                  <div key={s.name} className={`script-row ${activeScript.name === s.name ? "active" : ""}`} onClick={async () => { const r = await api(`/api/scripts/${encodeURIComponent(s.name)}`); setActiveScript({ name: s.name, content: r.content }); }}>
+                    <span className="mono">{s.name}.js</span>
+                    <span style={{ fontSize: 12, color: "var(--muted)" }}>{s.title}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="card">
+                <div className="card-header">
+                  <input type="text" placeholder="插件名 (如 smzdm)" value={activeScript.name} onChange={e => setActiveScript(s => ({ ...s, name: e.target.value }))} style={{ maxWidth: 260 }} className="mono" />
+                  <div className="toolbar">
+                    <button className="btn sm primary" onClick={async () => { await api("/api/scripts", { method: "POST", body: JSON.stringify(activeScript) }); toast("脚本已保存"); loadScripts(); }}><Save size={13} /> 保存</button>
+                    <button className="btn sm danger" onClick={async () => { if (activeScript.name && confirm("确认删除？")) { await api(`/api/scripts/${encodeURIComponent(activeScript.name)}`, { method: "DELETE" }); setActiveScript({ name: "", content: "" }); loadScripts(); } }}><Trash2 size={13} /> 删除</button>
+                  </div>
+                </div>
+                <textarea className="code-editor" value={activeScript.content} onChange={e => setActiveScript(s => ({ ...s, content: e.target.value }))} placeholder="// 选择左侧脚本或新建..." />
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* Logs */}
+        {tab === "logs" && (
+          <>
+            <div className="page-header">
+              <div><h1>日志管理</h1><div className="page-sub">查看历史任务执行记录与完整输出</div></div>
+              <button className="btn sm" onClick={loadLogs}><RefreshCw size={14} /> 刷新</button>
+            </div>
+            <div className="card table-wrap">
+              <table>
+                <thead><tr><th>时间</th><th>任务</th><th>结果</th><th>耗时</th><th>摘要</th><th>操作</th></tr></thead>
+                <tbody>
+                  {logs.length ? logs.map(l => (
+                    <tr key={l.id}>
+                      <td className="mono">{l.created_at.slice(0, 19).replace("T", " ")}</td>
+                      <td><strong>{l.task_name}</strong></td>
+                      <td><span className={`badge ${l.ok ? "ok" : "fail"}`}>{l.ok ? "成功" : "失败"}</span></td>
+                      <td className="mono">{fmtMs(l.duration_ms)}</td>
+                      <td>{l.summary}</td>
+                      <td><button className="btn sm" onClick={() => setLogModal({ title: l.task_name, body: `${l.summary}\n\n${l.output}` })}>详情</button></td>
+                    </tr>
+                  )) : <tr><td colSpan={6} style={{ color: "var(--muted)", textAlign: "center" }}>暂无日志</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+
+        {/* Settings */}
+        {tab === "settings" && (
+          <>
+            <div className="page-header">
+              <div><h1>通知与系统设置</h1><div className="page-sub">14 种推送渠道（明文 URL）、账号安全与登录审计</div></div>
+              <div className="tabs-bar">
+                <button className={`tab-pill ${settingTab === "notify" ? "active" : ""}`} onClick={() => setSettingTab("notify")}><Bell size={13} style={{ verticalAlign: -2, marginRight: 5 }} />通知设置</button>
+                <button className={`tab-pill ${settingTab === "security" ? "active" : ""}`} onClick={() => setSettingTab("security")}><Shield size={13} style={{ verticalAlign: -2, marginRight: 5 }} />安全设置</button>
+                <button className={`tab-pill ${settingTab === "loginlogs" ? "active" : ""}`} onClick={() => { setSettingTab("loginlogs"); loadLoginLogs(); }}>登录日志</button>
+                <button className={`tab-pill ${settingTab === "appearance" ? "active" : ""}`} onClick={() => setSettingTab("appearance")}>界面外观</button>
+              </div>
+            </div>
+
+            {settingTab === "notify" && (
+              <>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginBottom: 14 }}>
+                  <button className="btn" onClick={async () => { await api("/api/notify/test", { method: "POST" }); toast("测试通知已发送"); }}><Send size={14} /> 发送测试通知</button>
+                  <button className="btn primary" onClick={saveNotify}><Save size={14} /> 保存配置</button>
+                </div>
+                <div className="grid-2">
+                  <div className="card">
+                    <div className="card-header"><h3 className="card-title">Bark / Server酱 / 飞书</h3></div>
+                    <NotifyField label="Bark URL" k="bark_url" form={notifyForm} setForm={setNotifyForm} placeholder="https://api.day.app/YOUR_KEY" />
+                    <NotifyField label="Bark 分组" k="bark_group" form={notifyForm} setForm={setNotifyForm} placeholder="checkin-hub-rs" />
+                    <NotifyField label="Server酱 SendKey" k="sc_key" form={notifyForm} setForm={setNotifyForm} />
+                    <NotifyField label="飞书机器人 Webhook URL" k="fs_url" form={notifyForm} setForm={setNotifyForm} placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+                  </div>
+                  <div className="card">
+                    <div className="card-header"><h3 className="card-title">企业微信 / 钉钉</h3></div>
+                    <NotifyField label="企业微信机器人 Webhook URL" k="wecom_url" form={notifyForm} setForm={setNotifyForm} />
+                    <NotifyField label="企业微信应用 (corpid,corpsecret,touser,agentid)" k="wecom_am" form={notifyForm} setForm={setNotifyForm} placeholder="ww...,secret,@all,1000002" />
+                    <NotifyField label="钉钉机器人 Webhook URL" k="ding_url" form={notifyForm} setForm={setNotifyForm} />
+                    <NotifyField label="钉钉加签 Secret (选填)" k="ding_secret" form={notifyForm} setForm={setNotifyForm} />
+                  </div>
+                  <div className="card">
+                    <div className="card-header"><h3 className="card-title">Telegram / PushPlus / WxPusher</h3></div>
+                    <NotifyField label="Telegram Bot Token" k="tg_token" form={notifyForm} setForm={setNotifyForm} />
+                    <NotifyField label="Telegram Chat ID" k="tg_chat" form={notifyForm} setForm={setNotifyForm} />
+                    <NotifyField label="Telegram 反代地址 (选填)" k="tg_base" form={notifyForm} setForm={setNotifyForm} placeholder="https://api.telegram.org" />
+                    <NotifyField label="PushPlus Token" k="pp_token" form={notifyForm} setForm={setNotifyForm} />
+                    <NotifyField label="WxPusher AppToken" k="wx_token" form={notifyForm} setForm={setNotifyForm} />
+                    <NotifyField label="WxPusher UIDs (分号隔开)" k="wx_uids" form={notifyForm} setForm={setNotifyForm} />
+                  </div>
+                  <div className="card">
+                    <div className="card-header"><h3 className="card-title">Gotify / Ntfy / PushDeer / PushMe / Webhook</h3></div>
+                    <NotifyField label="Gotify URL" k="gotify_url" form={notifyForm} setForm={setNotifyForm} placeholder="https://gotify.example.com" />
+                    <NotifyField label="Gotify Token" k="gotify_token" form={notifyForm} setForm={setNotifyForm} />
+                    <NotifyField label="Ntfy URL" k="ntfy_url" form={notifyForm} setForm={setNotifyForm} placeholder="https://ntfy.sh" />
+                    <NotifyField label="Ntfy Topic" k="ntfy_topic" form={notifyForm} setForm={setNotifyForm} />
+                    <NotifyField label="PushDeer Key" k="deer_key" form={notifyForm} setForm={setNotifyForm} />
+                    <NotifyField label="PushMe Key" k="pushme_key" form={notifyForm} setForm={setNotifyForm} />
+                    <NotifyField label="自定义 Webhook URL" k="webhook_url" form={notifyForm} setForm={setNotifyForm} />
+                  </div>
+                </div>
+              </>
+            )}
+
+            {settingTab === "security" && (
+              <div className="card" style={{ maxWidth: 420 }}>
+                <div className="card-header"><h3 className="card-title">修改管理员用户名与密码</h3></div>
+                <form onSubmit={async e => {
+                  e.preventDefault();
+                  try {
+                    const r = await api("/api/auth/password", { method: "POST", body: JSON.stringify(pwdForm) });
+                    localStorage.setItem(TOKEN_KEY, r.token);
+                    setAuth(a => a ? { ...a, username: r.username } : null);
+                    setPwdForm(f => ({ ...f, password: "" }));
+                    toast("已更新");
+                  } catch (err: any) { toast(err.message); }
+                }}>
+                  <div className="field"><label>新用户名</label><input type="text" value={pwdForm.username} onChange={e => setPwdForm(f => ({ ...f, username: e.target.value }))} required /></div>
+                  <div className="field"><label>新密码 (至少 6 位)</label><input type="password" value={pwdForm.password} onChange={e => setPwdForm(f => ({ ...f, password: e.target.value }))} minLength={6} required /></div>
+                  <button type="submit" className="btn primary">保存修改</button>
+                </form>
+              </div>
+            )}
+
+            {settingTab === "loginlogs" && (
+              <div className="card table-wrap">
+                <table>
+                  <thead><tr><th>登录时间</th><th>用户名</th><th>登录 IP</th><th>状态</th></tr></thead>
+                  <tbody>
+                    {loginLogs.length ? loginLogs.map(l => (
+                      <tr key={l.id}>
+                        <td className="mono">{l.created_at.slice(0, 19).replace("T", " ")}</td>
+                        <td>{l.username}</td>
+                        <td className="mono">{l.ip}</td>
+                        <td><span className={`badge ${l.ok ? "ok" : "fail"}`}>{l.ok ? "成功" : "失败"}</span></td>
+                      </tr>
+                    )) : <tr><td colSpan={4} style={{ color: "var(--muted)", textAlign: "center" }}>暂无登录记录</td></tr>}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {settingTab === "appearance" && (
+              <div className="card" style={{ maxWidth: 360 }}>
+                <div className="card-header"><h3 className="card-title">颜色主题</h3></div>
+                <div className="field">
+                  <select value={theme} onChange={e => { setTheme(e.target.value); applyTheme(e.target.value); }}>
+                    <option value="system">跟随系统</option>
+                    <option value="light">浅色模式</option>
+                    <option value="dark">深色模式</option>
+                  </select>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </main>
+
+      {/* Modals */}
+      <Modal open={!!taskModal} title={taskModal?.id ? "编辑任务" : "新建任务"} onClose={() => setTaskModal(null)}>
+        {taskModal && (
+          <form onSubmit={saveTask}>
+            <div className="field"><label>任务名称</label><input type="text" value={taskModal.name} onChange={e => setTaskModal({ ...taskModal, name: e.target.value })} required /></div>
+            <div className="field"><label>执行引擎</label>
+              <select value={taskModal.task_type} onChange={e => setTaskModal({ ...taskModal, task_type: e.target.value })}>
+                <option value="js">QuickJS 插件 (js)</option>
+                <option value="exec">外部程序 (exec)</option>
+              </select>
+            </div>
+            {taskModal.task_type === "js"
+              ? <div className="field"><label>插件名 (plugins/*.js)</label><input type="text" value={taskModal.plugin} onChange={e => setTaskModal({ ...taskModal, plugin: e.target.value })} placeholder="smzdm" /></div>
+              : <div className="field"><label>命令路径</label><input type="text" value={taskModal.command} onChange={e => setTaskModal({ ...taskModal, command: e.target.value })} /></div>}
+            <div className="field"><label>Cron 表达式 (5位或6位)</label><input type="text" className="mono" value={taskModal.cron} onChange={e => setTaskModal({ ...taskModal, cron: e.target.value })} required /></div>
+            <div className="field"><label>标签 / 关联订阅</label>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                <input type="text" value={taskModal.labels} onChange={e => setTaskModal({ ...taskModal, labels: e.target.value })} placeholder="标签" />
+                <input type="text" value={taskModal.subscription_name} onChange={e => setTaskModal({ ...taskModal, subscription_name: e.target.value })} placeholder="关联订阅 (选填)" />
+              </div>
+            </div>
+            <div className="field"><label>随机浮动时间 (避免集中触发被风控)</label>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 110px", gap: 8 }}>
+                <input type="number" min={0} value={taskModal.jitter_val} onChange={e => setTaskModal({ ...taskModal, jitter_val: Number(e.target.value) })} />
+                <select value={taskModal.jitter_unit} onChange={e => setTaskModal({ ...taskModal, jitter_unit: e.target.value })}>
+                  <option value="s">秒 (s)</option>
+                  <option value="m">分钟 (m)</option>
+                  <option value="h">小时 (h)</option>
+                </select>
+              </div>
+            </div>
+            <div className="modal-foot">
+              <button type="button" className="btn" onClick={() => setTaskModal(null)}>取消</button>
+              <button type="submit" className="btn primary">保存</button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      <Modal open={!!envModal} title={envModal?.id ? "编辑环境变量" : "新建环境变量"} onClose={() => setEnvModal(null)}>
+        {envModal && (
+          <form onSubmit={saveEnv}>
+            <div className="field"><label>变量名 (如 SMZDM_COOKIE)</label><input type="text" className="mono" value={envModal.name} onChange={e => setEnvModal({ ...envModal, name: e.target.value })} required /></div>
+            <div className="field"><label>变量值</label><textarea rows={4} className="mono" value={envModal.value} onChange={e => setEnvModal({ ...envModal, value: e.target.value })} required /></div>
+            <div className="field"><label>备注</label><input type="text" value={envModal.remark} onChange={e => setEnvModal({ ...envModal, remark: e.target.value })} placeholder="主号" /></div>
+            <div className="modal-foot">
+              <button type="button" className="btn" onClick={() => setEnvModal(null)}>取消</button>
+              <button type="submit" className="btn primary">保存</button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      <Modal open={subModal} title={(subForm as any).id ? "编辑订阅" : "添加插件订阅"} onClose={() => { setSubModal(false); setSubForm({ name: "", url: "", batch_size: 2, stagger_mins: 15 }); }}>
+        <form onSubmit={async e => {
+          e.preventDefault();
+          const editId = (subForm as any).id;
+          await api(editId ? `/api/subscriptions/${editId}` : "/api/subscriptions", {
+            method: editId ? "PUT" : "POST",
+            body: JSON.stringify({ ...subForm, auto_add_cron: true }),
+          });
+          setSubModal(false);
+          setSubForm({ name: "", url: "", batch_size: 2, stagger_mins: 15 });
+          toast(editId ? "订阅已更新" : "订阅已添加");
+          loadSubs();
+        }}>
+          <div className="field"><label>订阅名称</label><input type="text" value={subForm.name} onChange={e => setSubForm({ ...subForm, name: e.target.value })} required placeholder="什么值得买" /></div>
+          <div className="field"><label>GitHub 仓库地址 / 清单 .json / 单脚本 .js URL</label><input type="text" value={subForm.url} onChange={e => setSubForm({ ...subForm, url: e.target.value })} required placeholder="https://github.com/SamProjects/checkin-hub-rs" /></div>
+          <div className="field"><label>分批次错峰执行设置（每批任务数 / 错峰分钟）</label>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <input type="number" min={1} value={subForm.batch_size} onChange={e => setSubForm({ ...subForm, batch_size: Number(e.target.value) })} placeholder="每批任务数" />
+              <input type="number" min={0} value={subForm.stagger_mins} onChange={e => setSubForm({ ...subForm, stagger_mins: Number(e.target.value) })} placeholder="错峰间隔(分钟)" />
+            </div>
+          </div>
+          <div className="modal-foot">
+            <button type="button" className="btn" onClick={() => setSubModal(false)}>取消</button>
+            <button type="submit" className="btn primary">保存</button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal open={!!logModal} title={logModal?.title || "执行日志"} onClose={() => setLogModal(null)}>
+        <pre className="log-pre">{logModal?.body}</pre>
+      </Modal>
+
+      {toastMsg && <div className="toast">{toastMsg}</div>}
+    </div>
+  );
+}
+
+function KpiCard({ label, value, icon, tone }: { label: string; value: any; icon: React.ReactNode; tone?: "accent" | "success" | "danger" }) {
+  return (
+    <div className="kpi-card">
+      <div>
+        <div className="kpi-label">{label}</div>
+        <div className="kpi-val">{value}</div>
+      </div>
+      <div className={`kpi-icon ${tone || ""}`}>{icon}</div>
+    </div>
+  );
+}
+
+function NotifyField({ label, k, form, setForm, placeholder }: { label: string; k: string; form: Record<string, string>; setForm: any; placeholder?: string }) {
+  return (
+    <div className="field">
+      <label>{label}</label>
+      <input type="text" value={form[k] || ""} onChange={e => setForm((f: any) => ({ ...f, [k]: e.target.value }))} placeholder={placeholder} />
+    </div>
+  );
+}
+
+function TrendChart({ points }: { points: { date: string; total: number; success: number; failed: number }[] }) {
+  const w = 840, h = 200, padL = 36, padR = 18, padT = 18, padB = 28;
+  const maxVal = Math.max(4, ...points.map(p => p.total));
+  const xStep = (w - padL - padR) / Math.max(1, points.length - 1);
+  const yOf = (v: number) => padT + (h - padT - padB) * (1 - v / maxVal);
+  const coords = points.map((p, i) => [padL + i * xStep, yOf(p.total)]);
+  const line = coords.map(([x, y], i) => `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const area = `${line} L${coords[coords.length - 1][0].toFixed(1)},${h - padB} L${coords[0][0].toFixed(1)},${h - padB} Z`;
+
+  return (
+    <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: 210 }}>
+      <defs>
+        <linearGradient id="trendFill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#2563eb" stopOpacity="0.28" />
+          <stop offset="100%" stopColor="#2563eb" stopOpacity="0.01" />
+        </linearGradient>
+      </defs>
+      {[0, 0.5, 1].map((t, i) => {
+        const y = padT + (h - padT - padB) * t;
+        return <line key={i} x1={padL} x2={w - padR} y1={y} y2={y} stroke="var(--border)" strokeDasharray="3 3" />;
+      })}
+      <path d={area} fill="url(#trendFill)" />
+      <path d={line} fill="none" stroke="#2563eb" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+      {coords.map(([x, y], i) => (
+        <g key={i}>
+          <circle cx={x} cy={y} r="4.5" fill="var(--surface)" stroke="#2563eb" strokeWidth="2.5">
+            <title>{`${points[i].date}: 共 ${points[i].total} 次 (成功 ${points[i].success}, 失败 ${points[i].failed})`}</title>
+          </circle>
+          <text x={x} y={h - 6} textAnchor="middle" fill="var(--muted)" fontSize="11">{points[i].date}</text>
+        </g>
+      ))}
+    </svg>
+  );
+}

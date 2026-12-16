@@ -1,0 +1,389 @@
+use crate::config::{GlobalConfig, TaskConfig};
+use crate::runner::CheckinResult;
+use crate::store::KvStore;
+use anyhow::{anyhow, Context, Result};
+use base64::Engine as _;
+use hmac::{Hmac, Mac};
+use md5::{Digest as _, Md5};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::{Client, Method};
+use rquickjs::function::Async;
+use rquickjs::loader::{BuiltinLoader, BuiltinResolver, FileResolver, ScriptLoader};
+use rquickjs::{AsyncContext, AsyncRuntime, Function, Module};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+use tracing::{error, info, warn};
+
+#[derive(Debug, Deserialize)]
+struct HostHttpRequest {
+    method: Option<String>,
+    url: String,
+    headers: Option<HashMap<String, String>>,
+    body: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct HostHttpResponse {
+    status: u16,
+    ok: bool,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsRunOutput {
+    ok: bool,
+    summary: String,
+    #[serde(default)]
+    details: Option<String>,
+}
+
+pub fn resolve_plugin_path(plugins_dir: &Path, plugin: &str) -> Result<PathBuf> {
+    let direct = plugins_dir.join(format!("{plugin}.js"));
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    let index = plugins_dir.join(plugin).join("index.js");
+    if index.is_file() {
+        return Ok(index);
+    }
+    let raw = PathBuf::from(plugin);
+    if raw.is_file() {
+        return Ok(raw);
+    }
+    Err(anyhow!(
+        "plugin '{}' not found in {} (checked {}.js and {}/index.js)",
+        plugin,
+        plugins_dir.display(),
+        plugin,
+        plugin
+    ))
+}
+
+const HOST_SHIM_JS: &str = r#"
+globalThis.__buildCtx = function(accountJson, envJson) {
+  const account = JSON.parse(accountJson);
+  const env = JSON.parse(envJson);
+  globalThis.process = { env };
+  async function request(opts) {
+    const raw = await __host_http(JSON.stringify(opts));
+    const resp = JSON.parse(raw);
+    return {
+      status: resp.status,
+      ok: resp.ok,
+      headers: resp.headers,
+      text: resp.body,
+      json() {
+        return JSON.parse(resp.body);
+      }
+    };
+  }
+  return {
+    account,
+    env,
+    http: {
+      request,
+      get(url, opts = {}) {
+        return request({ ...opts, method: "GET", url });
+      },
+      post(url, body, opts = {}) {
+        const headers = { ...(opts.headers || {}) };
+        let payload = body;
+        if (body !== null && body !== undefined && typeof body === "object") {
+          payload = JSON.stringify(body);
+          if (!Object.keys(headers).some(k => k.toLowerCase() === "content-type")) {
+            headers["Content-Type"] = "application/json";
+          }
+        }
+        return request({ ...opts, method: "POST", url, headers, body: payload == null ? null : String(payload) });
+      }
+    },
+    crypto: {
+      md5: (s) => __host_md5(String(s)),
+      sha256: (s) => __host_sha256(String(s)),
+      hmacSha256: (key, data) => __host_hmac_sha256(String(key), String(data)),
+      base64Encode: (s) => __host_b64_encode(String(s)),
+      base64Decode: (s) => __host_b64_decode(String(s)),
+      urlEncode: (s) => __host_url_encode(String(s)),
+      urlDecode: (s) => __host_url_decode(String(s)),
+    },
+    store: {
+      get: (k) => {
+        const v = __host_store_get(String(k));
+        return v === "" ? null : v;
+      },
+      set: (k, v) => __host_store_set(String(k), String(v)),
+      delete: (k) => __host_store_del(String(k)),
+    },
+    log: {
+      info: (...args) => __host_log("info", args.map(String).join(" ")),
+      warn: (...args) => __host_log("warn", args.map(String).join(" ")),
+      error: (...args) => __host_log("error", args.map(String).join(" ")),
+    },
+    sleep: (ms) => __host_sleep(Number(ms) || 0),
+  };
+};
+"#;
+
+pub async fn run_js_task(
+    task: &TaskConfig,
+    global: &GlobalConfig,
+    store: &KvStore,
+    label: &str,
+    account: &HashMap<String, serde_json::Value>,
+    env_map: &HashMap<String, String>,
+) -> Result<CheckinResult> {
+    let plugin_name = task
+        .plugin
+        .as_deref()
+        .ok_or_else(|| anyhow!("js task '{}' is missing 'plugin'", task.name))?;
+    let plugin_path = resolve_plugin_path(&global.plugins_dir, plugin_name)?;
+    let plugin_source = std::fs::read_to_string(&plugin_path)
+        .with_context(|| format!("failed to read plugin: {}", plugin_path.display()))?;
+
+    let plugin_dir = plugin_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let runtime = AsyncRuntime::new()?;
+    let resolver = (
+        BuiltinResolver::default(),
+        FileResolver::default().with_path(plugin_dir.to_string_lossy().into_owned()),
+    );
+    let loader = (BuiltinLoader::default(), ScriptLoader::default());
+    runtime.set_loader(resolver, loader).await;
+
+    let ctx = AsyncContext::full(&runtime).await?;
+    let http_client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .cookie_store(true)
+        .build()?;
+
+    let store_ns = plugin_name.to_string();
+    let task_name = task.name.clone();
+    let account_json = serde_json::to_string(account)?;
+    let env_json = serde_json::to_string(env_map)?;
+    let module_name = plugin_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("plugin.js")
+        .to_string();
+
+    let raw_result: String = rquickjs::async_with!(ctx => |qctx| {
+        let globals = qctx.globals();
+
+        // HTTP binding
+        let client_clone = http_client.clone();
+        globals.set(
+            "__host_http",
+            Function::new(
+                qctx.clone(),
+                Async(move |req_json: String| {
+                    let client = client_clone.clone();
+                    async move {
+                        let req: HostHttpRequest = serde_json::from_str(&req_json)
+                            .map_err(|e| rquickjs::Error::new_from_js_message("string", "HostHttpRequest", e.to_string()))?;
+                        let method = Method::from_str(
+                            req.method.as_deref().unwrap_or("GET").to_uppercase().as_str(),
+                        )
+                        .map_err(|e| rquickjs::Error::new_from_js_message("string", "Method", e.to_string()))?;
+
+                        let mut builder = client.request(method, &req.url);
+                        if let Some(ms) = req.timeout_ms {
+                            builder = builder.timeout(Duration::from_millis(ms));
+                        }
+                        if let Some(hdrs) = req.headers {
+                            let mut map = HeaderMap::new();
+                            for (k, v) in hdrs {
+                                if let (Ok(name), Ok(val)) =
+                                    (HeaderName::from_str(&k), HeaderValue::from_str(&v))
+                                {
+                                    map.insert(name, val);
+                                }
+                            }
+                            builder = builder.headers(map);
+                        }
+                        if let Some(body) = req.body {
+                            builder = builder.body(body);
+                        }
+
+                        let resp = builder
+                            .send()
+                            .await
+                            .map_err(|e| rquickjs::Error::new_from_js_message("http", "response", e.to_string()))?;
+                        let status = resp.status().as_u16();
+                        let ok = resp.status().is_success();
+                        let mut resp_headers = HashMap::new();
+                        for (k, v) in resp.headers() {
+                            if let Ok(val) = v.to_str() {
+                                resp_headers.insert(k.to_string(), val.to_string());
+                            }
+                        }
+                        let body = resp
+                            .text()
+                            .await
+                            .map_err(|e| rquickjs::Error::new_from_js_message("http", "body", e.to_string()))?;
+
+                        let out = HostHttpResponse {
+                            status,
+                            ok,
+                            headers: resp_headers,
+                            body,
+                        };
+                        serde_json::to_string(&out)
+                            .map_err(|e| rquickjs::Error::new_from_js_message("http", "json", e.to_string()))
+                    }
+                }),
+            )?,
+        )?;
+
+        // Sleep binding
+        globals.set(
+            "__host_sleep",
+            Function::new(
+                qctx.clone(),
+                Async(move |ms: u64| async move {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }),
+            )?,
+        )?;
+
+        // Crypto bindings
+        globals.set(
+            "__host_md5",
+            Function::new(qctx.clone(), |s: String| {
+                let mut hasher = Md5::new();
+                hasher.update(s.as_bytes());
+                hex::encode(hasher.finalize())
+            })?,
+        )?;
+        globals.set(
+            "__host_sha256",
+            Function::new(qctx.clone(), |s: String| {
+                let mut hasher = Sha256::new();
+                hasher.update(s.as_bytes());
+                hex::encode(hasher.finalize())
+            })?,
+        )?;
+        globals.set(
+            "__host_hmac_sha256",
+            Function::new(qctx.clone(), |key: String, data: String| {
+                type HmacSha256 = Hmac<Sha256>;
+                let mut mac =
+                    HmacSha256::new_from_slice(key.as_bytes()).expect("hmac accepts any key");
+                mac.update(data.as_bytes());
+                hex::encode(mac.finalize().into_bytes())
+            })?,
+        )?;
+        globals.set(
+            "__host_b64_encode",
+            Function::new(qctx.clone(), |s: String| {
+                base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
+            })?,
+        )?;
+        globals.set(
+            "__host_b64_decode",
+            Function::new(qctx.clone(), |s: String| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(s.as_bytes())
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or_default()
+            })?,
+        )?;
+        globals.set(
+            "__host_url_encode",
+            Function::new(qctx.clone(), |s: String| urlencoding::encode(&s).into_owned())?,
+        )?;
+        globals.set(
+            "__host_url_decode",
+            Function::new(qctx.clone(), |s: String| {
+                urlencoding::decode(&s)
+                    .map(|c| c.into_owned())
+                    .unwrap_or(s)
+            })?,
+        )?;
+
+        // Store bindings
+        let s_get = store.clone();
+        let ns_get = store_ns.clone();
+        globals.set(
+            "__host_store_get",
+            Function::new(qctx.clone(), move |k: String| {
+                s_get.get(&ns_get, &k).unwrap_or_default()
+            })?,
+        )?;
+        let s_set = store.clone();
+        let ns_set = store_ns.clone();
+        globals.set(
+            "__host_store_set",
+            Function::new(qctx.clone(), move |k: String, v: String| {
+                let _ = s_set.set(&ns_set, &k, v);
+            })?,
+        )?;
+        let s_del = store.clone();
+        let ns_del = store_ns.clone();
+        globals.set(
+            "__host_store_del",
+            Function::new(qctx.clone(), move |k: String| {
+                let _ = s_del.delete(&ns_del, &k);
+            })?,
+        )?;
+
+        // Log binding
+        let log_task = task_name.clone();
+        globals.set(
+            "__host_log",
+            Function::new(qctx.clone(), move |level: String, msg: String| {
+                match level.as_str() {
+                    "warn" => warn!(task = %log_task, "{msg}"),
+                    "error" => error!(task = %log_task, "{msg}"),
+                    _ => info!(task = %log_task, "{msg}"),
+                }
+            })?,
+        )?;
+
+        // Load host shim
+        qctx.eval::<(), _>(HOST_SHIM_JS)?;
+
+        // Evaluate plugin as ES Module and invoke exported `run(ctx)`
+        let module = Module::declare(qctx.clone(), module_name, plugin_source)?;
+        let (evaluated, eval_promise) = module.eval()?;
+        eval_promise.into_future::<()>().await?;
+
+        let run_fn: Function = evaluated.get("run")?;
+        let build_ctx: Function = globals.get("__buildCtx")?;
+        let js_ctx: rquickjs::Value = build_ctx.call((account_json, env_json))?;
+
+        let ret: rquickjs::Value = run_fn.call((js_ctx,))?;
+        let final_val = if let Some(promise) = ret.as_promise() {
+            promise.clone().into_future::<rquickjs::Value>().await?
+        } else {
+            ret
+        };
+
+        let json_str = qctx
+            .json_stringify(final_val)?
+            .and_then(|s| s.to_string().ok())
+            .unwrap_or_else(|| r#"{"ok":true,"summary":"done"}"#.to_string());
+        Ok::<String, rquickjs::Error>(json_str)
+    })
+    .await
+    .map_err(|e| anyhow!("js execution error: {e}"))?;
+
+    let parsed: JsRunOutput = serde_json::from_str(&raw_result)
+        .with_context(|| format!("plugin must return {{ ok, summary, details? }}, got: {raw_result}"))?;
+
+    Ok(CheckinResult {
+        account: label.to_string(),
+        ok: parsed.ok,
+        summary: parsed.summary,
+        details: parsed.details,
+    })
+}
