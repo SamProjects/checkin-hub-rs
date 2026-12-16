@@ -6,9 +6,9 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-# Stage 2: Build static Rust binary
-FROM rust:alpine AS rust-builder
-RUN apk add --no-cache musl-dev clang-dev
+# Stage 2: Build Rust binary
+FROM rust:1-slim AS rust-builder
+RUN apt-get update -qq && apt-get install -y -qq libclang-dev pkg-config && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY Cargo.toml ./
 COPY src ./src
@@ -17,8 +17,8 @@ COPY --from=web-builder /app/web/dist ./web/dist
 RUN cargo build --release
 
 # Stage 3: Minimal runtime image
-FROM alpine:3.20
-RUN apk add --no-cache ca-certificates tzdata
+FROM debian:bookworm-slim
+RUN apt-get update -qq && apt-get install -y -qq ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
 COPY --from=rust-builder /app/target/release/checkin-hub-rs /usr/local/bin/checkin-hub-rs
