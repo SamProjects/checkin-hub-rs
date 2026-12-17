@@ -588,7 +588,7 @@ export default function App() {
                         toast(info.has_update ? `发现新版本 ${info.latest}` : "当前已是最新版本");
                       } catch (err: any) { toast(err.message); }
                     }}><RefreshCw size={14} /> 检查更新</button>
-                    {updateInfo?.asset_url && (
+                    {updateInfo?.has_update && updateInfo?.asset_url && (
                       <button className="btn primary" disabled={updating} onClick={async () => {
                         if (!confirm(`确认更新到 ${updateInfo.latest} 并重启服务？`)) return;
                         setUpdating(true);
@@ -603,7 +603,10 @@ export default function App() {
                   </div>
                   {updateInfo && (
                     <div style={{ fontSize: 13, background: "var(--surface-subtle)", padding: 12, borderRadius: 8 }}>
-                      <div>最新版本：<strong className="mono">{updateInfo.latest || "-"}</strong> · 目标架构：<span className="mono">{updateInfo.target}</span></div>
+                      <div>
+                        最新版本：<strong className="mono">{updateInfo.latest || "-"}</strong> · 目标架构：<span className="mono">{updateInfo.target}</span>
+                        {!updateInfo.has_update && <span className="badge ok" style={{ marginLeft: 8 }}>已是最新版本</span>}
+                      </div>
                       {updateInfo.notes && <pre className="log-pre" style={{ marginTop: 8, maxHeight: 160 }}>{updateInfo.notes}</pre>}
                     </div>
                   )}
