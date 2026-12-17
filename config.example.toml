@@ -46,32 +46,9 @@ accounts = [
   { remark = "测试账号", token = "demo-token-123" }
 ]
 
-# 示例 2：什么值得买（多子任务拆分，环境变量配置 SMZDM_COOKIE 与可选 SMZDM_SK）
-[[tasks]]
-name = "什么值得买-每日签到"
-enabled = false
-type = "js"
-plugin = "checkin-hub-rs-smzdm/smzdm_checkin"
-cron = "10 8 * * *"
-jitter_secs = 300
+# 提示：什么值得买等社区插件请直接在 Web UI「订阅管理」中添加仓库订阅（如 https://github.com/SamProjects/checkin-hub-rs-smzdm）自动同步
 
-[[tasks]]
-name = "什么值得买-每日抽奖"
-enabled = false
-type = "js"
-plugin = "checkin-hub-rs-smzdm/smzdm_lottery"
-cron = "20 8 * * *"
-jitter_secs = 300
-
-[[tasks]]
-name = "什么值得买-每日奖励"
-enabled = false
-type = "js"
-plugin = "checkin-hub-rs-smzdm/smzdm_reward"
-cron = "25 14 * * *"
-jitter_secs = 600
-
-# 示例 3：外部进程托管（兼容现有 Go / Python / Shell 程序，如悦秀会、越秀房宝）
+# 示例 2：外部进程托管（兼容现有 Go / Python / Shell 程序，如悦秀会、越秀房宝）
 [[tasks]]
 name = "悦秀会"
 enabled = false
