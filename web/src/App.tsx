@@ -30,7 +30,15 @@ import { api, applyTheme, fmtJitter, fmtMs, TOKEN_KEY } from "./api";
 import { Modal } from "./Modal";
 
 type TabKey = "dashboard" | "tasks" | "subs" | "envs" | "scripts" | "logs" | "settings";
-type SettingTab = "notify" | "security" | "loginlogs" | "appearance";
+type SettingTab = "notify" | "system" | "security" | "loginlogs" | "appearance";
+
+const GH_PROXY_PRESETS = [
+  { label: "直连 (无代理)", value: "" },
+  { label: "ghfast.top", value: "https://ghfast.top/" },
+  { label: "gh-proxy.com", value: "https://gh-proxy.com/" },
+  { label: "mirror.ghproxy.com", value: "https://mirror.ghproxy.com/" },
+  { label: "ghproxy.net", value: "https://ghproxy.net/" },
+];
 
 export default function App() {
   const [auth, setAuth] = useState<{ initialized: boolean; authenticated: boolean; username: string; version: string } | null>(null);
@@ -51,6 +59,9 @@ export default function App() {
   const [loginLogs, setLoginLogs] = useState<any[]>([]);
   const [settingTab, setSettingTab] = useState<SettingTab>("notify");
   const [theme, setTheme] = useState(localStorage.getItem("checkin_theme") || "system");
+  const [ghProxy, setGhProxy] = useState("");
+  const [updateInfo, setUpdateInfo] = useState<any>(null);
+  const [updating, setUpdating] = useState(false);
 
   // Modals
   const [taskModal, setTaskModal] = useState<any | null>(null);
@@ -127,7 +138,7 @@ export default function App() {
     if (next === "envs") loadEnvs();
     if (next === "scripts") loadScripts();
     if (next === "logs") loadLogs();
-    if (next === "settings") { loadNotify(); loadLoginLogs(); }
+    if (next === "settings") { loadNotify(); loadLoginLogs(); api("/api/system/github-proxy").then(r => setGhProxy(r.proxy || "")).catch(() => {}); }
   };
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
@@ -533,11 +544,72 @@ export default function App() {
               <div><h1>通知与系统设置</h1><div className="page-sub">14 种推送渠道（明文 URL）、账号安全与登录审计</div></div>
               <div className="tabs-bar">
                 <button className={`tab-pill ${settingTab === "notify" ? "active" : ""}`} onClick={() => setSettingTab("notify")}><Bell size={13} style={{ verticalAlign: -2, marginRight: 5 }} />通知设置</button>
+                <button className={`tab-pill ${settingTab === "system" ? "active" : ""}`} onClick={() => setSettingTab("system")}><RefreshCw size={13} style={{ verticalAlign: -2, marginRight: 5 }} />更新与代理</button>
                 <button className={`tab-pill ${settingTab === "security" ? "active" : ""}`} onClick={() => setSettingTab("security")}><Shield size={13} style={{ verticalAlign: -2, marginRight: 5 }} />安全设置</button>
                 <button className={`tab-pill ${settingTab === "loginlogs" ? "active" : ""}`} onClick={() => { setSettingTab("loginlogs"); loadLoginLogs(); }}>登录日志</button>
                 <button className={`tab-pill ${settingTab === "appearance" ? "active" : ""}`} onClick={() => setSettingTab("appearance")}>界面外观</button>
               </div>
             </div>
+
+            {settingTab === "system" && (
+              <div className="grid-2">
+                <div className="card">
+                  <div className="card-header"><h3 className="card-title">GitHub 加速代理</h3></div>
+                  <p style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 0 }}>
+                    用于加速订阅脚本拉取与在线更新下载（支持自定义前缀）。
+                  </p>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
+                    {GH_PROXY_PRESETS.map(p => (
+                      <button key={p.label} type="button" className={`btn sm ${ghProxy === p.value ? "primary" : ""}`} onClick={() => setGhProxy(p.value)}>
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="field">
+                    <label>代理前缀 URL（留空表示直连）</label>
+                    <input type="text" className="mono" value={ghProxy} onChange={e => setGhProxy(e.target.value)} placeholder="https://ghfast.top/" />
+                  </div>
+                  <button className="btn primary" onClick={async () => { await api("/api/system/github-proxy", { method: "PUT", body: JSON.stringify({ proxy: ghProxy }) }); toast("GitHub 代理已保存"); }}>
+                    <Save size={14} /> 保存代理设置
+                  </button>
+                </div>
+
+                <div className="card">
+                  <div className="card-header"><h3 className="card-title">应用在线更新</h3></div>
+                  <p style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 0 }}>
+                    当前版本：<strong className="mono">v{auth.version}</strong>（更新仅替换程序二进制，不会覆盖 config.toml 与数据）。
+                  </p>
+                  <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+                    <button className="btn" onClick={async () => {
+                      toast("正在检查最新版本...");
+                      try {
+                        const info = await api("/api/system/update/check");
+                        setUpdateInfo(info);
+                        toast(info.has_update ? `发现新版本 ${info.latest}` : "当前已是最新版本");
+                      } catch (err: any) { toast(err.message); }
+                    }}><RefreshCw size={14} /> 检查更新</button>
+                    {updateInfo?.asset_url && (
+                      <button className="btn primary" disabled={updating} onClick={async () => {
+                        if (!confirm(`确认更新到 ${updateInfo.latest} 并重启服务？`)) return;
+                        setUpdating(true);
+                        toast("正在下载并替换二进制，请稍候...");
+                        try {
+                          const r = await api("/api/system/update/apply", { method: "POST", body: JSON.stringify({ asset_url: updateInfo.asset_url }) });
+                          toast(r.message || "更新成功，正在重启");
+                        } catch (err: any) { toast(err.message); }
+                        finally { setUpdating(false); }
+                      }}>一键更新到 {updateInfo.latest}</button>
+                    )}
+                  </div>
+                  {updateInfo && (
+                    <div style={{ fontSize: 13, background: "var(--surface-subtle)", padding: 12, borderRadius: 8 }}>
+                      <div>最新版本：<strong className="mono">{updateInfo.latest || "-"}</strong> · 目标架构：<span className="mono">{updateInfo.target}</span></div>
+                      {updateInfo.notes && <pre className="log-pre" style={{ marginTop: 8, maxHeight: 160 }}>{updateInfo.notes}</pre>}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             {settingTab === "notify" && (
               <>

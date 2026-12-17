@@ -122,6 +122,9 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/logs", get(list_logs))
         .route("/api/notify", get(get_notify).put(save_notify))
         .route("/api/notify/test", post(test_notify))
+        .route("/api/system/github-proxy", get(get_github_proxy).put(save_github_proxy))
+        .route("/api/system/update/check", get(check_update))
+        .route("/api/system/update/apply", post(apply_update))
         .fallback(static_handler)
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -783,8 +786,10 @@ async fn sync_sub(
                     let mut downloaded = 0usize;
                     let mut failed = 0usize;
                     let mut created_tasks = 0usize;
+                    let gh_proxy = get_gh_proxy_prefix(&st.db);
                     for rel_path in target_paths {
-                        let raw_url = format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{rel_path}");
+                        let raw_base = format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{rel_path}");
+                        let raw_url = apply_gh_proxy(&gh_proxy, &raw_base);
                         let mut fetched_content: Option<String> = None;
 
                         if let Ok(r) = client.get(&raw_url).send().await {
@@ -1145,4 +1150,245 @@ async fn test_notify(State(st): State<WebState>, headers: HeaderMap) -> impl Int
         .send("测试通知 checkin-hub-rs", "如果你看到这条消息，说明通知渠道配置成功！")
         .await;
     Json(json!({ "ok": true })).into_response()
+}
+
+fn get_gh_proxy_prefix(db: &Database) -> String {
+    db.get_setting("github_proxy")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn apply_gh_proxy(proxy: &str, url: &str) -> String {
+    let p = proxy.trim();
+    if p.is_empty() {
+        return url.to_string();
+    }
+    let prefix = if p.ends_with('/') {
+        p.to_string()
+    } else {
+        format!("{p}/")
+    };
+    format!("{prefix}{url}")
+}
+
+fn current_target_triple() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "aarch64") => "aarch64-unknown-linux-musl",
+        ("linux", "arm") => "armv7-unknown-linux-musleabihf",
+        ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+        ("windows", "x86_64") => "x86_64-pc-windows-gnu",
+        _ => "x86_64-unknown-linux-musl",
+    }
+}
+
+#[derive(Deserialize)]
+struct ProxyPayload {
+    proxy: String,
+}
+
+async fn get_github_proxy(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    Json(json!({ "proxy": get_gh_proxy_prefix(&st.db) })).into_response()
+}
+
+async fn save_github_proxy(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ProxyPayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let _ = st.db.set_setting("github_proxy", body.proxy.trim());
+    Json(json!({ "ok": true, "proxy": body.proxy.trim() })).into_response()
+}
+
+async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    let target = current_target_triple();
+    let client = reqwest::Client::builder()
+        .user_agent("checkin-hub-rs")
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap();
+
+    let url = "https://api.github.com/repos/SamProjects/checkin-hub-rs/releases/latest";
+    match client.get(url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let v: serde_json::Value = resp.json().await.unwrap_or_default();
+            let latest_tag = v["tag_name"].as_str().unwrap_or("").to_string();
+            let latest_ver = latest_tag.trim_start_matches('v');
+            let has_update = !latest_ver.is_empty() && latest_ver != current;
+            let notes = v["body"].as_str().unwrap_or("").to_string();
+            let asset_url = v["assets"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter().find(|a| {
+                        a["name"]
+                            .as_str()
+                            .map(|n| n.contains(target))
+                            .unwrap_or(false)
+                    })
+                })
+                .and_then(|a| a["browser_download_url"].as_str())
+                .map(|s| s.to_string());
+
+            Json(json!({
+                "current": current,
+                "latest": latest_tag,
+                "has_update": has_update,
+                "target": target,
+                "asset_url": asset_url,
+                "notes": notes,
+            }))
+            .into_response()
+        }
+        Ok(resp) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("检查更新失败: HTTP {}", resp.status()) })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("检查更新网络异常: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ApplyUpdatePayload {
+    asset_url: String,
+}
+
+async fn apply_update(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<ApplyUpdatePayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    if cfg!(target_os = "windows") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Windows 请直接下载最新 zip 压缩包覆盖 checkin-hub-rs.exe" })),
+        )
+            .into_response();
+    }
+
+    let proxy = get_gh_proxy_prefix(&st.db);
+    let download_url = apply_gh_proxy(&proxy, body.asset_url.trim());
+    let client = reqwest::Client::builder()
+        .user_agent("checkin-hub-rs")
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .unwrap();
+
+    let resp = match client.get(&download_url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("下载更新包失败: HTTP {} ({download_url})", r.status()) })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("下载更新包异常: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("读取更新包失败: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let tmp_dir = std::env::temp_dir().join("checkin_hub_update");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let archive_path = tmp_dir.join("update.tar.gz");
+    if let Err(e) = std::fs::write(&archive_path, &bytes) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("写入临时文件失败: {e}") })),
+        )
+            .into_response();
+    }
+
+    let tar_status = tokio::process::Command::new("tar")
+        .args(["-xzf", archive_path.to_str().unwrap_or("update.tar.gz"), "-C", tmp_dir.to_str().unwrap_or("/tmp")])
+        .status()
+        .await;
+    if !matches!(tar_status, Ok(s) if s.success()) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "解压更新包失败（请确认系统已安装 tar）" })),
+        )
+            .into_response();
+    }
+
+    let new_bin = tmp_dir.join("checkin-hub-rs");
+    let cur_exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("无法定位当前程序路径: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let staging = cur_exe.with_extension("new");
+    if let Err(e) = std::fs::copy(&new_bin, &staging) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("写入新二进制失败: {e}") })),
+        )
+            .into_response();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755));
+    }
+    if let Err(e) = std::fs::rename(&staging, &cur_exe) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("替换二进制失败: {e}") })),
+        )
+            .into_response();
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // Exit after sending HTTP response so procd/systemd/docker respawn brings up the new version
+    tokio::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        std::process::exit(0);
+    });
+
+    Json(json!({
+        "ok": true,
+        "message": "更新成功，服务正在重启（约 3 秒后刷新页面即可）"
+    }))
+    .into_response()
 }
