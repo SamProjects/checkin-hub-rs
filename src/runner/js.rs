@@ -169,11 +169,7 @@ pub async fn run_js_task(
     let task_name = task.name.clone();
     let account_json = serde_json::to_string(account)?;
     let env_json = serde_json::to_string(env_map)?;
-    let module_name = plugin_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("plugin.js")
-        .to_string();
+    let module_name = plugin_path.to_string_lossy().into_owned();
 
     let raw_result: String = rquickjs::async_with!(ctx => |qctx| {
         let globals = qctx.globals();
@@ -353,26 +349,45 @@ pub async fn run_js_task(
         qctx.eval::<(), _>(HOST_SHIM_JS)?;
 
         // Evaluate plugin as ES Module and invoke exported `run(ctx)`
-        let module = Module::declare(qctx.clone(), module_name, plugin_source)?;
-        let (evaluated, eval_promise) = module.eval()?;
-        eval_promise.into_future::<()>().await?;
+        let run_res: rquickjs::Result<String> = async {
+            let module = Module::declare(qctx.clone(), module_name, plugin_source)?;
+            let (evaluated, eval_promise) = module.eval()?;
+            eval_promise.into_future::<()>().await?;
 
-        let run_fn: Function = evaluated.get("run")?;
-        let build_ctx: Function = globals.get("__buildCtx")?;
-        let js_ctx: rquickjs::Value = build_ctx.call((account_json, env_json))?;
+            let run_fn: Function = evaluated.get("run")?;
+            let build_ctx: Function = globals.get("__buildCtx")?;
+            let js_ctx: rquickjs::Value = build_ctx.call((account_json, env_json))?;
 
-        let ret: rquickjs::Value = run_fn.call((js_ctx,))?;
-        let final_val = if let Some(promise) = ret.as_promise() {
-            promise.clone().into_future::<rquickjs::Value>().await?
-        } else {
-            ret
-        };
+            let ret: rquickjs::Value = run_fn.call((js_ctx,))?;
+            let final_val = if let Some(promise) = ret.as_promise() {
+                promise.clone().into_future::<rquickjs::Value>().await?
+            } else {
+                ret
+            };
 
-        let json_str = qctx
-            .json_stringify(final_val)?
-            .and_then(|s| s.to_string().ok())
-            .unwrap_or_else(|| r#"{"ok":true,"summary":"done"}"#.to_string());
-        Ok::<String, rquickjs::Error>(json_str)
+            let json_str = qctx
+                .json_stringify(final_val)?
+                .and_then(|s| s.to_string().ok())
+                .unwrap_or_else(|| r#"{"ok":true,"summary":"done"}"#.to_string());
+            Ok(json_str)
+        }
+        .await;
+
+        match run_res {
+            Ok(s) => Ok::<String, rquickjs::Error>(s),
+            Err(rquickjs::Error::Exception) => {
+                let exc = qctx.catch();
+                let msg = if let Some(obj) = exc.as_object() {
+                    let m: String = obj.get("message").unwrap_or_default();
+                    let stack: String = obj.get("stack").unwrap_or_default();
+                    if stack.is_empty() { m } else { format!("{m}\n{stack}") }
+                } else {
+                    format!("{exc:?}")
+                };
+                Err(rquickjs::Error::new_from_js_message("js", "exception", msg))
+            }
+            Err(e) => Err(e),
+        }
     })
     .await
     .map_err(|e| anyhow!("js execution error: {e}"))?;
