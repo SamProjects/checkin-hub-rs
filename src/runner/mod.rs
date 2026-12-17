@@ -73,22 +73,21 @@ pub async fn execute_task(
 pub fn format_notification(task_name: &str, results: &[CheckinResult]) -> (String, String) {
     let total = results.len();
     let ok_count = results.iter().filter(|r| r.ok).count();
-    let icon = if ok_count == total {
-        "✅"
+    let title = if ok_count == total {
+        format!("成功 {task_name}")
     } else if ok_count == 0 {
-        "❌"
+        format!("失败 {task_name}")
     } else {
-        "⚠️"
+        format!("部分成功 {task_name} ({ok_count}/{total})")
     };
-    let title = format!("{icon} {task_name} ({ok_count}/{total})");
 
     let mut lines = Vec::new();
     for r in results {
-        let mark = if r.ok { "✅" } else { "❌" };
-        lines.push(format!("- {mark} **{}**: {}", r.account, r.summary));
+        let status = if r.ok { "成功" } else { "失败" };
+        lines.push(format!("[{status}] {}: {}", r.account, r.summary));
         if let Some(details) = &r.details {
             if !details.trim().is_empty() {
-                lines.push(format!("  {}", details.trim()));
+                lines.push(details.trim().to_string());
             }
         }
     }

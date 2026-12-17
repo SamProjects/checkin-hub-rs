@@ -1107,7 +1107,7 @@ async fn test_notify(State(st): State<WebState>, headers: HeaderMap) -> impl Int
     }
     let cfg = st.db.get_notify_config(&st.config.notify);
     Notifier::new(cfg)
-        .send("🔔 checkin-hub-rs 测试通知", "如果你看到这条消息，说明通知渠道配置成功！")
+        .send("测试通知 checkin-hub-rs", "如果你看到这条消息，说明通知渠道配置成功！")
         .await;
     Json(json!({ "ok": true })).into_response()
 }
