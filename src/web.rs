@@ -779,56 +779,86 @@ async fn sync_sub(
                         paths
                     };
 
+                    let total_files = target_paths.len();
                     let mut downloaded = 0usize;
+                    let mut failed = 0usize;
                     let mut created_tasks = 0usize;
                     for rel_path in target_paths {
                         let raw_url = format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{rel_path}");
-                        if let Ok(file_resp) = client.get(&raw_url).send().await {
-                            if file_resp.status().is_success() {
-                                if let Ok(content) = file_resp.text().await {
-                                    let local_rel = rel_path.strip_prefix("plugins/").unwrap_or(&rel_path);
-                                    let dest = st.config.global.plugins_dir.join(&repo).join(local_rel);
-                                    if let Some(parent) = dest.parent() {
-                                        let _ = std::fs::create_dir_all(parent);
-                                    }
-                                    if std::fs::write(&dest, &content).is_ok() {
-                                        downloaded += 1;
-                                        // Only top-level .js files with `export async function run` become scheduled subtasks
-                                        if sub.auto_add_cron
-                                            && !local_rel.contains('/')
-                                            && content.contains("function run")
-                                        {
-                                            let stem = local_rel.trim_end_matches(".js");
-                                            let plugin_name = format!("{repo}/{stem}");
-                                            let meta = plugin_mgr::parse_meta(&dest, plugin_name.clone());
-                                            let base_cron = meta.cron.unwrap_or_else(|| "0 8 * * *".to_string());
-                                            let batch_idx = (created_tasks as i64) / sub.batch_size.max(1);
-                                            let staggered = stagger_cron(&base_cron, batch_idx * sub.stagger_mins);
-                                            let _ = st.db.upsert_task(
-                                                None,
-                                                &meta.title,
-                                                true,
-                                                "js",
-                                                Some(&plugin_name),
-                                                None,
-                                                &[],
-                                                &staggered,
-                                                180,
-                                                "s",
-                                                60,
-                                                &sub.name,
-                                                Some(&sub.name),
-                                            );
-                                            created_tasks += 1;
-                                        }
-                                    }
+                        let mut fetched_content: Option<String> = None;
+
+                        if let Ok(r) = client.get(&raw_url).send().await {
+                            if r.status().is_success() {
+                                fetched_content = r.text().await.ok();
+                            }
+                        }
+
+                        // Fallback to api.github.com raw endpoint (same host as tree API, more reliable on OpenWrt/CN networks)
+                        if fetched_content.is_none() {
+                            let api_raw_url = format!("https://api.github.com/repos/{owner}/{repo}/contents/{rel_path}");
+                            if let Ok(r) = client
+                                .get(&api_raw_url)
+                                .header("Accept", "application/vnd.github.raw+json")
+                                .send()
+                                .await
+                            {
+                                if r.status().is_success() {
+                                    fetched_content = r.text().await.ok();
                                 }
                             }
                         }
+
+                        let Some(content) = fetched_content else {
+                            failed += 1;
+                            continue;
+                        };
+
+                        let local_rel = rel_path.strip_prefix("plugins/").unwrap_or(&rel_path);
+                        let dest = st.config.global.plugins_dir.join(&repo).join(local_rel);
+                        if let Some(parent) = dest.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if std::fs::write(&dest, &content).is_ok() {
+                            downloaded += 1;
+                            // Only top-level .js files with `export async function run` become scheduled subtasks
+                            if sub.auto_add_cron
+                                && !local_rel.contains('/')
+                                && content.contains("function run")
+                            {
+                                let stem = local_rel.trim_end_matches(".js");
+                                let plugin_name = format!("{repo}/{stem}");
+                                let meta = plugin_mgr::parse_meta(&dest, plugin_name.clone());
+                                let base_cron = meta.cron.unwrap_or_else(|| "0 8 * * *".to_string());
+                                let batch_idx = (created_tasks as i64) / sub.batch_size.max(1);
+                                let staggered = stagger_cron(&base_cron, batch_idx * sub.stagger_mins);
+                                let _ = st.db.upsert_task(
+                                    None,
+                                    &meta.title,
+                                    true,
+                                    "js",
+                                    Some(&plugin_name),
+                                    None,
+                                    &[],
+                                    &staggered,
+                                    180,
+                                    "s",
+                                    60,
+                                    &sub.name,
+                                    Some(&sub.name),
+                                );
+                                created_tasks += 1;
+                            }
+                        } else {
+                            failed += 1;
+                        }
                     }
-                    let status = format!("仓库同步成功: {downloaded} 个脚本，创建/更新 {created_tasks} 个子任务");
+                    let status = if failed > 0 {
+                        format!("仓库同步完成: {downloaded}/{total_files} 个脚本 (失败 {failed})，创建/更新 {created_tasks} 个子任务")
+                    } else {
+                        format!("仓库同步成功: {downloaded}/{total_files} 个脚本，创建/更新 {created_tasks} 个子任务")
+                    };
                     let _ = st.db.update_subscription_sync(id, &status);
-                    return Json(json!({ "ok": true, "status": status })).into_response();
+                    return Json(json!({ "ok": failed == 0, "status": status })).into_response();
                 }
             }
             Ok(resp) => {
