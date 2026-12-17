@@ -118,7 +118,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/subscriptions/{id}", put(update_sub).delete(delete_sub))
         .route("/api/subscriptions/{id}/sync", post(sync_sub))
         .route("/api/scripts", get(list_scripts).post(save_script))
-        .route("/api/scripts/{name}", get(read_script).delete(delete_script))
+        .route("/api/scripts/{*name}", get(read_script).delete(delete_script))
         .route("/api/logs", get(list_logs))
         .route("/api/notify", get(get_notify).put(save_notify))
         .route("/api/notify/test", post(test_notify))
@@ -1020,11 +1020,14 @@ async fn list_scripts(State(st): State<WebState>, headers: HeaderMap) -> impl In
 }
 
 fn sanitize_script_name(name: &str) -> Option<String> {
-    let trimmed = name.trim().trim_end_matches(".js");
+    let decoded = urlencoding::decode(name)
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|_| name.to_string());
+    let trimmed = decoded.trim().trim_start_matches('/').trim_end_matches(".js");
     if trimmed.is_empty()
         || trimmed.contains("..")
-        || trimmed.contains('/')
         || trimmed.contains('\\')
+        || trimmed.starts_with('/')
     {
         return None;
     }
@@ -1066,8 +1069,10 @@ async fn save_script(
     let Some(filename) = sanitize_script_name(&body.name) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "非法文件名" }))).into_response();
     };
-    let _ = std::fs::create_dir_all(&st.config.global.plugins_dir);
     let path = st.config.global.plugins_dir.join(&filename);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     match std::fs::write(&path, &body.content) {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         Err(err) => (
