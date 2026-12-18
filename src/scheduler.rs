@@ -155,9 +155,15 @@ pub async fn run_daemon(
                             sleep(Duration::from_secs(jitter)).await;
                         }
                     }
-                    let Ok(_permit) = WORKERS.acquire().await else { return };
-                    let Ok(Some(current)) = db_c.get_task(db_task.id) else { return };
-                    if !current.enabled || current.cron != db_task.cron { return; }
+                    let Ok(_permit) = WORKERS.acquire().await else {
+                        return;
+                    };
+                    let Ok(Some(current)) = db_c.get_task(db_task.id) else {
+                        return;
+                    };
+                    if !current.enabled || current.cron != db_task.cron {
+                        return;
+                    }
                     let db_task = current;
                     let task_cfg = db_task.to_task_config(&cfg_c);
                     let env_map = db_c.enabled_env_map().unwrap_or_default();
@@ -207,4 +213,42 @@ pub async fn run_daemon(
     };
     sched_handle.abort();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn five_fields_start_on_the_minute() {
+        let start = "2026-02-01T10:10:42Z"
+            .parse::<chrono::DateTime<Utc>>()
+            .unwrap();
+        let next = parse_cron("* * * * *")
+            .unwrap()
+            .after(&start)
+            .next()
+            .unwrap();
+        assert_eq!(next - start, chrono::Duration::seconds(18));
+        assert!(parse_cron("61 * * * *").is_err());
+    }
+
+    #[test]
+    fn consecutive_second_ticks() {
+        let start = Utc::now();
+        let ticks: Vec<_> = parse_cron("* * * * * *")
+            .unwrap()
+            .after(&start)
+            .take(4)
+            .collect();
+        assert_eq!(ticks[3] - ticks[0], chrono::Duration::seconds(3));
+    }
+
+    #[test]
+    fn duplicate_reservation_is_released_on_drop() {
+        let reservation = reserve(93).unwrap();
+        assert!(reserve(93).is_none());
+        drop(reservation);
+        assert!(reserve(93).is_some());
+    }
 }
