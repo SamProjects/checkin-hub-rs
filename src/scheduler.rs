@@ -72,6 +72,7 @@ pub async fn run_daemon(
 
     // Start Web UI server in background
     let web_state = crate::web::WebState {
+        setup_code: crate::web::setup_code(&db, &config.global.data_dir)?,
         db: db.clone(),
         store: store.clone(),
         config: Arc::clone(&config),

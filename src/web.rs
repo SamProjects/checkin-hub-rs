@@ -28,6 +28,7 @@ pub struct WebState {
     pub db: Database,
     pub store: KvStore,
     pub config: Arc<AppConfig>,
+    pub setup_code: Option<Arc<str>>,
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -40,6 +41,39 @@ fn random_hex(len: usize) -> String {
     let mut bytes = vec![0u8; len];
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
+}
+
+/// Bootstrap is authorized by possession of a local, one-time code.
+/// Never return it in HTTP status, process arguments or logs.
+pub fn setup_code(db: &Database, dir: &std::path::Path) -> anyhow::Result<Option<Arc<str>>> {
+    use std::io::Write;
+    if db.get_setting("auth_password_hash")?.is_some() {
+        return Ok(None);
+    }
+    let path = dir.join("setup-code");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let code = match options.open(&path) {
+        Ok(mut file) => {
+            let value = random_hex(24);
+            writeln!(file, "{value}")?;
+            value
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let meta = std::fs::symlink_metadata(&path)?;
+            anyhow::ensure!(meta.is_file() && meta.len() <= 64, "无效的初始化码文件");
+            std::fs::read_to_string(&path)?.trim().to_owned()
+        }
+        Err(err) => return Err(err.into()),
+    };
+    anyhow::ensure!(code.len() == 48 && code.bytes().all(|c| c.is_ascii_hexdigit()), "无效的初始化码");
+    info!(path = %path.display(), "首次设置管理员请读取本机初始化码文件");
+    Ok(Some(code.into()))
 }
 
 fn get_or_init_secret(db: &Database) -> String {
@@ -195,6 +229,7 @@ async fn auth_status(State(st): State<WebState>, headers: HeaderMap) -> impl Int
 
 #[derive(Deserialize)]
 struct AuthPayload {
+    setup_code: Option<String>,
     username: String,
     password: String,
 }
@@ -230,6 +265,10 @@ async fn auth_setup(
             Json(json!({ "error": "管理员账号已初始化，请直接登录" })),
         );
     }
+    if !matches!((&st.setup_code, &body.setup_code),
+        (Some(expected), Some(submitted)) if submitted.trim() == expected.as_ref()) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"请核对本机数据目录内的 setup-code 初始化码"})));
+    }
     let user = body.username.trim();
     if user.is_empty() || user.contains(':') || body.password.len() < 6 {
         return (
@@ -242,6 +281,9 @@ async fn auth_setup(
     };
     if st.db.save_admin(user, &hash, &random_hex(32), true).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"初始化保存失败"})));
+    }
+    if let Err(err) = std::fs::remove_file(st.config.global.data_dir.join("setup-code")) {
+        tracing::warn!(%err, "无法清理已失效的初始化码文件");
     }
     let token = issue_token(&st.db, user);
     (

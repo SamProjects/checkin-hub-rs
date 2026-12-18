@@ -40,6 +40,7 @@ const GH_PROXY_PRESETS = [
 export default function App() {
   const [auth, setAuth] = useState<{ initialized: boolean; authenticated: boolean; username: string; version: string } | null>(null);
   const [authUser, setAuthUser] = useState("admin");
+  const [setupCode, setSetupCode] = useState("");
   const [authPass, setAuthPass] = useState("");
   const [tab, setTab] = useState<TabKey>("dashboard");
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -156,8 +157,9 @@ export default function App() {
     e.preventDefault();
     try {
       const endpoint = auth?.initialized ? "/api/auth/login" : "/api/auth/setup";
-      const res = await api(endpoint, { method: "POST", body: JSON.stringify({ username: authUser, password: authPass }) });
+      const res = await api(endpoint, { method: "POST", body: JSON.stringify({ username: authUser, password: authPass, setup_code: auth?.initialized ? undefined : setupCode }) });
       localStorage.setItem(TOKEN_KEY, res.token);
+      setSetupCode("");
       setAuthPass("");
       toast(auth?.initialized ? "登录成功" : "管理员初始化完成");
       boot();
@@ -179,6 +181,12 @@ export default function App() {
           <h1>{auth.initialized ? "管理员登录" : "初始化管理员账号"}</h1>
           <p>{auth.initialized ? "登录 checkin-hub-rs 管理签到任务与环境变量" : "首次启动请设置管理员密码（至少 6 位）以保护 Cookie 与配置安全"}</p>
           <form onSubmit={handleAuthSubmit}>
+            {!auth.initialized && <div className="field">
+              <label htmlFor="setup-code">初始化码</label>
+              <input id="setup-code" type="password" autoComplete="one-time-code" required
+                value={setupCode} onChange={e => setSetupCode(e.target.value)} />
+              <small>请从主机数据目录中的 setup-code 文件读取。默认路径为 data/setup-code。</small>
+            </div>}
             <div className="field">
               <label>用户名</label>
               <input type="text" value={authUser} onChange={e => setAuthUser(e.target.value)} required autoComplete="username" />
