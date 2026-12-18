@@ -315,7 +315,18 @@ async fn list_tasks(State(st): State<WebState>, headers: HeaderMap) -> impl Into
         return e.into_response();
     }
     match st.db.list_tasks() {
-        Ok(tasks) => Json(tasks).into_response(),
+        Ok(mut tasks) => {
+            let tz = st.config.global.timezone.parse().unwrap_or(chrono_tz::UTC);
+            let now = chrono::Utc::now().with_timezone(&tz);
+            for task in &mut tasks {
+                task.active = crate::scheduler::active(task.id);
+                if task.enabled {
+                    task.next_run_at = crate::scheduler::parse_cron(&task.cron).ok()
+                        .and_then(|s| s.after(&now).next()).map(|t| t.to_rfc3339());
+                }
+            }
+            Json(tasks).into_response()
+        },
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),

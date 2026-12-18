@@ -43,6 +43,10 @@ impl Drop for Reservation {
     }
 }
 
+pub fn active(id: i64) -> bool {
+    ACTIVE.lock().unwrap().contains(&id)
+}
+
 pub fn reserve(id: i64) -> Option<Reservation> {
     let mut active = ACTIVE.lock().unwrap();
     if active.len() >= 128 || !active.insert(id) {

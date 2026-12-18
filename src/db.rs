@@ -23,6 +23,10 @@ pub struct DbTask {
     pub labels: String,
     pub subscription_name: Option<String>,
     pub last_run_at: Option<String>,
+    #[serde(default)]
+    pub next_run_at: Option<String>,
+    #[serde(default)]
+    pub active: bool,
     pub last_status: Option<String>,
     pub last_duration_ms: Option<i64>,
     pub created_at: String,
@@ -281,6 +285,8 @@ impl Database {
             labels: r.get(11)?,
             subscription_name: r.get(12)?,
             last_run_at: r.get(13)?,
+            next_run_at: None,
+            active: false,
             last_status: r.get(14)?,
             last_duration_ms: r.get(15)?,
             created_at: r.get(16)?,
