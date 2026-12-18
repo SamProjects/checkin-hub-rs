@@ -2,6 +2,20 @@
 
 用 Rust 写的轻量签到调度工具，打算用来替代青龙面板，主要跑在 ARMv7 OpenWrt 软路由和 Linux 服务器上。
 
+## 0.2.2 Linux 原生降权
+
+推荐让服务管理器直接使用专用非特权账户运行。Linux 下通过 root 启动时，程序会在初始化异步运行时、读取业务配置、打开数据库和监听端口之前，切换到本地 `/etc/passwd` 中的 `checkin-hub` 账户。也可以在启动参数中指定专用 UID 和 GID。找不到账户、指定零值、降权或校验失败都会退出。不要将二进制设为 setuid。
+
+```sh
+# 在服务目录运行，示例数字须替换为本机专用账户对应的非零 UID 和 GID
+./checkin-hub-rs --run-as 10001:10001 -c config.toml daemon --host 127.0.0.1 --port 5700
+```
+
+- 升级已有 root 部署前先停服并备份。将程序放在专用账户可遍历的目录中，确保它能读配置和执行程序，但不能修改程序、启动脚本或配置。由管理员提前创建数据和插件目录，赋予专用账户读写权限，包括已有数据库、WAL 和缓存文件。程序不会递归修改文件所有者。
+- `--run-as` 只切换进程身份，不创建账户。请先核实数字未被其他服务占用。未指定参数时仅自动查找名为 `checkin-hub` 的账户。Linux 需要可读取的 `/proc/self/status` 来校验降权结果。
+- 如使用 OpenWrt procd 或 systemd，优先直接指定低权限用户和组。不要给服务附加特权组、额外 capabilities 或敏感的继承文件描述符。启动后在 `/proc/<PID>/status` 查看 Uid、Gid、CapEff 与 NoNewPrivs。
+- 本版本不会改变已运行的旧进程，替换后需要重启。容器默认已是非特权用户，不需要额外指定 `--run-as`。
+
 ## 0.2.1 安全升级
 
 - 从旧版升级前停服并备份配置和整个数据目录。已有管理员无需初始化码，会话签名更新后请重新登录。旧版本容器用户请确认挂载目录权限，再升级镜像。
@@ -32,7 +46,7 @@ docker run -d \
   -v checkin-data:/app/data \
   -v checkin-plugins:/app/plugins \
   -e TZ=Asia/Shanghai \
-  ghcr.io/samprojects/checkin-hub-rs:0.2.1
+  ghcr.io/samprojects/checkin-hub-rs:0.2.2
 ```
 
 新安装请在可信的主机终端执行 `docker exec checkin-hub-rs cat /app/data/setup-code`，将初始化码填入面板。不要分享该文件或将它写入日志。既有用户应继续使用原卷和挂载目录，切勿直接用新卷替换已有数据。

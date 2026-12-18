@@ -1,6 +1,6 @@
 services:
   checkin-hub-rs:
-    image: ghcr.io/samprojects/checkin-hub-rs:0.2.1
+    image: ghcr.io/samprojects/checkin-hub-rs:0.2.2
     container_name: checkin-hub-rs
     restart: unless-stopped
     user: "10001:10001"
