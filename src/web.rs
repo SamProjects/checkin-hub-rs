@@ -481,6 +481,12 @@ async fn run_task_now(
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
     }
+    let Some(_reservation) = crate::scheduler::reserve(id) else {
+        return (StatusCode::CONFLICT, Json(json!({"error":"任务已在运行或队列已满"}))).into_response();
+    };
+    let Ok(_permit) = crate::scheduler::WORKERS.acquire().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let Some(db_task) = st.db.get_task(id).ok().flatten() else {
         return (
             StatusCode::NOT_FOUND,

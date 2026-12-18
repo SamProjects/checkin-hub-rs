@@ -30,6 +30,27 @@ pub fn parse_cron(expr: &str) -> Result<Schedule> {
     Schedule::from_str(&normalized).map_err(|e| anyhow!("invalid cron expression '{expr}': {e}"))
 }
 
+// Reserve before spawning, including time spent waiting for jitter.
+static ACTIVE: std::sync::Mutex<std::collections::BTreeSet<i64>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+pub static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+pub struct Reservation(i64);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        ACTIVE.lock().unwrap().remove(&self.0);
+    }
+}
+
+pub fn reserve(id: i64) -> Option<Reservation> {
+    let mut active = ACTIVE.lock().unwrap();
+    if active.len() >= 128 || !active.insert(id) {
+        return None;
+    }
+    Some(Reservation(id))
+}
+
 pub static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub async fn run_daemon(
@@ -111,10 +132,15 @@ pub async fn run_daemon(
                 if !db_task.enabled {
                     continue;
                 }
+                let Some(reservation) = reserve(*id) else {
+                    warn!(task_id = *id, "task already active or queue full");
+                    continue;
+                };
                 let db_c = db.clone();
                 let store_c = store.clone();
                 let cfg_c = Arc::clone(&config);
                 tokio::spawn(async move {
+                    let _reservation = reservation;
                     if db_task.jitter_secs > 0 {
                         let jitter = rand::thread_rng().gen_range(0..=db_task.jitter_secs as u64);
                         if jitter > 0 {
@@ -122,6 +148,10 @@ pub async fn run_daemon(
                             sleep(Duration::from_secs(jitter)).await;
                         }
                     }
+                    let Ok(_permit) = WORKERS.acquire().await else { return };
+                    let Ok(Some(current)) = db_c.get_task(db_task.id) else { return };
+                    if !current.enabled || current.cron != db_task.cron { return; }
+                    let db_task = current;
                     let task_cfg = db_task.to_task_config(&cfg_c);
                     let env_map = db_c.enabled_env_map().unwrap_or_default();
                     let started = Instant::now();
