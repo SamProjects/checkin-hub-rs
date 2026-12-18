@@ -12,7 +12,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::time::{sleep, Duration};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 /// Normalize 5-field standard cron (min hour dom mon dow) into 6-field cron (sec min hour dom mon dow).
 pub fn parse_cron(expr: &str) -> Result<Schedule> {
@@ -76,11 +76,7 @@ pub async fn run_daemon(
         store: store.clone(),
         config: Arc::clone(&config),
     };
-    let web_handle = tokio::spawn(async move {
-        if let Err(err) = crate::web::serve(web_state, &host, port).await {
-            error!(error = %err, "Web UI server exited with error");
-        }
-    });
+    let server = crate::web::serve(web_state, &host, port);
 
     // Keep a single next occurrence per task. A wake-up can coalesce missed
     // ticks, but a refresh must not replay a tick already dispatched.
@@ -205,9 +201,10 @@ pub async fn run_daemon(
         }
     });
 
-    tokio::signal::ctrl_c().await?;
-    info!("received shutdown signal, exiting");
-    web_handle.abort();
+    let result = tokio::select! {
+        result = server => result,
+        signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
+    };
     sched_handle.abort();
-    Ok(())
+    result
 }
