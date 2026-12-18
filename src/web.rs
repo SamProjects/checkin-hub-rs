@@ -230,10 +230,12 @@ async fn static_handler(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let target = if path.is_empty() { "index.html" } else { path };
 
-    let asset = WebAssets::get(target).or_else(|| WebAssets::get("index.html"));
+    let asset = WebAssets::get(target)
+        .map(|content| (target, content))
+        .or_else(|| WebAssets::get("index.html").map(|content| ("index.html", content)));
     match asset {
-        Some(content) => {
-            let mime = mime_guess::from_path(target).first_or_octet_stream();
+        Some((path, content)) => {
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
             ([(header::CONTENT_TYPE, mime.as_ref())], content.data).into_response()
         }
         None => (StatusCode::NOT_FOUND, "404 Not Found").into_response(),
@@ -1618,6 +1620,20 @@ mod tests {
         }
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn spa_fallback_uses_index_html_content_type() {
+        let index = WebAssets::get("index.html").unwrap();
+        for path in ["/", "/missing-spa-route", "/missing-spa-route.js"] {
+            let response = static_handler(path.parse().unwrap()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html");
+            let body = axum::body::to_bytes(response.into_body(), index.data.len())
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), index.data.as_ref());
+        }
     }
 
     #[tokio::test]
