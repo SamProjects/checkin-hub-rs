@@ -143,7 +143,7 @@ async fn main() -> Result<()> {
             }
 
             for dt in targets {
-                let tcfg = dt.to_task_config();
+                let tcfg = dt.to_task_config(&cfg);
                 let started = Instant::now();
                 let results = runner::execute_task(&tcfg, &cfg.global, &kv, &env_map).await?;
                 let dur_ms = started.elapsed().as_millis() as i64;

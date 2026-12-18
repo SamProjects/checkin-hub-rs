@@ -488,7 +488,7 @@ async fn run_task_now(
         )
             .into_response();
     };
-    let task_cfg = db_task.to_task_config();
+    let task_cfg = db_task.to_task_config(&st.config);
     let env_map = st.db.enabled_env_map().unwrap_or_default();
     let started = Instant::now();
     match execute_task(&task_cfg, &st.config.global, &st.store, &env_map).await {

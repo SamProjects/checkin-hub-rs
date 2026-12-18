@@ -224,7 +224,7 @@ impl Database {
         };
         if count == 0 {
             for t in &cfg.tasks {
-                let _ = self.upsert_task(
+                self.upsert_task(
                     None,
                     &t.name,
                     t.enabled,
@@ -241,7 +241,7 @@ impl Database {
                     t.timeout_secs.unwrap_or(cfg.global.timeout_secs) as i64,
                     "未分类",
                     None,
-                );
+                )?;
             }
         }
         if self.get_setting("notify")?.is_none() {
@@ -731,7 +731,12 @@ impl Database {
 }
 
 impl DbTask {
-    pub fn to_task_config(&self) -> TaskConfig {
+    pub fn to_task_config(&self, cfg: &AppConfig) -> TaskConfig {
+        // Keep credentials out of the database and the task list API.
+        let source = cfg.tasks.iter().find(|t| t.name == self.name
+            && t.plugin == self.plugin && t.command == self.command
+            && matches!((&t.task_type, self.task_type.as_str()),
+                        (TaskType::Js, "js") | (TaskType::Exec, "exec")));
         TaskConfig {
             name: self.name.clone(),
             enabled: self.enabled,
@@ -743,12 +748,12 @@ impl DbTask {
             plugin: self.plugin.clone(),
             command: self.command.clone(),
             args: self.args.clone(),
-            workdir: None,
+            workdir: source.and_then(|t| t.workdir.clone()),
             cron: self.cron.clone(),
             jitter_secs: Some(self.jitter_secs.max(0) as u64),
             timeout_secs: Some(self.timeout_secs.max(1) as u64),
-            accounts: Vec::new(),
-            env: HashMap::new(),
+            accounts: source.map(|t| t.accounts.clone()).unwrap_or_default(),
+            env: source.map(|t| t.env.clone()).unwrap_or_default(),
         }
     }
 }

@@ -82,7 +82,7 @@ pub async fn run_daemon(
                                                 sleep(Duration::from_secs(jitter)).await;
                                             }
                                         }
-                                        let task_cfg = db_task.to_task_config();
+                                        let task_cfg = db_task.to_task_config(&cfg_c);
                                         let env_map = db_c.enabled_env_map().unwrap_or_default();
                                         let started = Instant::now();
                                         match execute_task(&task_cfg, &cfg_c.global, &store_c, &env_map).await {
