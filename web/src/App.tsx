@@ -35,6 +35,24 @@ const GH_PROXY_PRESETS = [
   { label: "ghproxy.net", value: "https://ghproxy.net/" },
 ];
 
+const CREDENTIAL_GUIDES = [
+  {
+    label: "阿里云盘 (ALIYUNPAN_REFRESH_TOKEN)",
+    origin: "https://www.alipan.com",
+    code: "(() => { if (location.origin !== 'https://www.alipan.com') throw new Error('请在 https://www.alipan.com 运行'); const token = JSON.parse(localStorage.getItem('token') || 'null')?.refresh_token; if (typeof token !== 'string' || !token) throw new Error('请先登录阿里云盘'); copy(token); })();",
+  },
+  {
+    label: "恩山无线论坛 (ENSHAN_COOKIE)",
+    origin: "https://www.right.com.cn",
+    code: "(() => { if (location.origin !== 'https://www.right.com.cn') throw new Error('请在 https://www.right.com.cn 运行'); const cookies = document.cookie; if (!cookies) throw new Error('没有可读取的 Cookie，请查看 Network'); copy(cookies); })();",
+  },
+  {
+    label: "夸克网盘 (QUARK_COOKIE)",
+    origin: "https://pan.quark.cn",
+    code: "(() => { if (location.origin !== 'https://pan.quark.cn') throw new Error('请在 https://pan.quark.cn 运行'); const cookies = document.cookie; if (!cookies) throw new Error('没有可读取的 Cookie，请查看 Network'); copy(cookies); })();",
+  },
+];
+
 function normalizePluginUrl(value: unknown): URL | undefined {
   if (typeof value !== "string" || /[\p{Cc}\\]/u.test(value)) return;
   const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
@@ -86,6 +104,15 @@ export default function App() {
   const toast = (msg: string) => {
     setToastMsg(msg);
     setTimeout(() => setToastMsg(prev => (prev === msg ? null : prev)), 2600);
+  };
+
+  const copyGuideCode = async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      toast("已复制代码");
+    } catch {
+      toast("无法访问剪贴板，请手动选中代码复制");
+    }
   };
 
   const boot = async () => {
@@ -862,6 +889,9 @@ export default function App() {
         {envModal && (() => {
           const selectedPlugin = scripts.find(s => s.name === envModal.selectedPlugin);
           const pluginUrl = normalizePluginUrl(selectedPlugin?.url);
+          const credentialGuide = CREDENTIAL_GUIDES.find(guide =>
+            guide.origin === pluginUrl?.origin && guide.code === selectedPlugin?.snippet
+          );
           return (
             <form onSubmit={saveEnv}>
               {!envModal.id && scripts.length > 0 && (
@@ -912,10 +942,19 @@ export default function App() {
                   )}
                   {selectedPlugin.snippet && (
                     <div style={{ marginTop: 8 }}>
-                      <p style={{ color: "var(--text-secondary)", margin: "0 0 8px" }}>
-                        这段代码由插件提供，可能读取登录凭据。请勿在浏览器控制台执行未经审核的代码。
-                      </p>
-                      <pre className="log-pre" style={{ fontSize: 11.5 }}>{selectedPlugin.snippet}</pre>
+                      {credentialGuide ? (
+                        <>
+                          <p style={{ color: "var(--text-secondary)", margin: "0 0 8px" }}>
+                            在 {credentialGuide.origin} 登录自己的账号后，于浏览器控制台使用此代码。
+                          </p>
+                          <button type="button" className="btn sm" onClick={() => copyGuideCode(credentialGuide.code)}>复制代码</button>
+                        </>
+                      ) : (
+                        <p style={{ color: "var(--text-secondary)", margin: "0 0 8px" }}>
+                          这段代码由插件提供且未经审核，仅供预览。
+                        </p>
+                      )}
+                      <pre className="log-pre" style={{ fontSize: 11.5 }}>{credentialGuide?.code ?? selectedPlugin.snippet}</pre>
                     </div>
                   )}
                 </div>
@@ -1014,31 +1053,24 @@ export default function App() {
       <Modal open={envGuideModal} title="获取 Cookie / Token 指南" onClose={() => setEnvGuideModal(false)}>
         <div style={{ fontSize: 13, lineHeight: 1.65 }}>
           <p style={{ marginTop: 0, color: "var(--text-secondary)" }}>
-            以下脚本可直接在目标网站的浏览器 <strong>F12 → Console（控制台）</strong> 粘贴回车，一键复制到剪贴板：
+            登录自己的账号后，可在对应站点的浏览器 <strong>F12 → Console（控制台）</strong> 粘贴运行面板内置代码。代码只将读取到的值写入本机剪贴板。
           </p>
 
-          <div className="field">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-              <label style={{ margin: 0 }}>1. 阿里云盘 (ALIYUNPAN_REFRESH_TOKEN)</label>
-              <button type="button" className="btn sm" onClick={() => { navigator.clipboard?.writeText("copy(JSON.parse(localStorage.getItem('token')).refresh_token); console.log('已复制 ALIYUNPAN_REFRESH_TOKEN');"); toast("已复制代码"); }}>复制代码</button>
+          {CREDENTIAL_GUIDES.map(guide => (
+            <div key={guide.origin} className="field">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                <label style={{ margin: 0 }}>{guide.label}</label>
+                <button type="button" className="btn sm" onClick={() => copyGuideCode(guide.code)}>复制代码</button>
+              </div>
+              <div style={{ color: "var(--text-secondary)" }}>{guide.origin}</div>
+              <pre className="log-pre">{guide.code}</pre>
             </div>
-            <pre className="log-pre">{"copy(JSON.parse(localStorage.getItem('token')).refresh_token);\nconsole.log('已复制 ALIYUNPAN_REFRESH_TOKEN');"}</pre>
-          </div>
-
-          <div className="field">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-              <label style={{ margin: 0 }}>2. 通用非 HttpOnly Cookie</label>
-              <button type="button" className="btn sm" onClick={() => { navigator.clipboard?.writeText("copy(document.cookie); console.log('已复制 document.cookie');"); toast("已复制代码"); }}>复制代码</button>
-            </div>
-            <pre className="log-pre">{"copy(document.cookie);\nconsole.log('已复制 document.cookie');"}</pre>
-          </div>
+          ))}
 
           <div style={{ background: "var(--surface-subtle)", padding: 12, borderRadius: 8 }}>
-            <strong>带 HttpOnly 标记的网站（B站 / 贴吧 / V2EX / NodeSeek / 恩山）：</strong>
+            <strong>获取含 HttpOnly 字段的 Cookie</strong>
             <div style={{ marginTop: 6, color: "var(--text-secondary)" }}>
-              浏览器禁止 Console 读取 HttpOnly Cookie，请使用以下任意一种方式：
-              <br />• <strong>F12 → Network（网络）</strong>：刷新页面，点开第一个请求，复制 Request Headers 里的完整 <code>Cookie</code>。
-              <br />• <strong>浏览器扩展 Cookie-Editor</strong>：点击扩展图标 → <code>Export → Header String</code> 一键复制完整 Cookie。
+              控制台只能读取当前页面可访问的 Cookie。需要完整请求头时，打开 <strong>F12 → Network（网络）</strong> 后刷新页面，选择插件指南指定的站点请求，从 Request Headers 复制 <code>Cookie</code>。
             </div>
           </div>
         </div>
