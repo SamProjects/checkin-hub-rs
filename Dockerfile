@@ -21,8 +21,8 @@ FROM debian:bookworm-slim
 RUN apt-get update -qq && apt-get install -y -qq ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
-COPY --from=rust-builder /app/target/release/checkin-hub-rs /usr/local/bin/checkin-hub-rs
-COPY config.example.toml /app/config.example.toml
+COPY --chmod=0755 --from=rust-builder /app/target/release/checkin-hub-rs /usr/local/bin/checkin-hub-rs
+COPY --chmod=0644 config.example.toml /app/config.example.toml
 COPY --chown=10001:10001 plugins /app/plugins
 RUN mkdir -p /app/data /app/plugins && chown 10001:10001 /app/data /app/plugins && \
     cp /app/config.example.toml /app/config.toml
