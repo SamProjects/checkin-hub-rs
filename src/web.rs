@@ -1509,3 +1509,41 @@ async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl In
             .into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bootstrap_and_session_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("checkin-auth-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = Database::open(&dir).unwrap();
+        let code = setup_code(&db, &dir).unwrap().unwrap();
+        assert_eq!(setup_code(&db, &dir).unwrap().unwrap(), code);
+        let mut cfg: AppConfig = toml::from_str("").unwrap();
+        cfg.global.data_dir = dir.clone();
+        let state = WebState {
+            db: db.clone(), store: KvStore::open(&dir).unwrap(),
+            config: Arc::new(cfg), setup_code: Some(code.clone()),
+        };
+        let payload = |setup_code| Json(AuthPayload {
+            setup_code, username: "admin".to_owned(), password: random_hex(16),
+        });
+        let denied = auth_setup(State(state.clone()), payload(None)).await.into_response();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let ok = auth_setup(State(state.clone()), payload(Some(code.to_string()))).await.into_response();
+        assert!(ok.status().is_success());
+        assert!(!dir.join("setup-code").exists());
+        assert!(setup_code(&db, &dir).unwrap().is_none());
+        let mut headers = HeaderMap::new();
+        let token = issue_token(&db, "admin");
+        headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        assert!(verify_auth(&db, &headers).is_ok());
+        let changed = auth_change_password(State(state), headers.clone(), payload(None)).await.into_response();
+        assert!(changed.status().is_success());
+        assert!(verify_auth(&db, &headers).is_err());
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
