@@ -10,7 +10,7 @@ export async function api<T = any>(path: string, opts: RequestInit = {}): Promis
   };
   const token = sessionStorage.getItem(TOKEN_KEY);
   if (token) headers["Authorization"] = `Bearer ${token}`;
-  const res = await fetch(path, { ...opts, headers });
+  const res = await fetch(path, { ...opts, headers, mode: "same-origin", redirect: "error" });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const err: any = new Error(data.error || `HTTP ${res.status}`);
