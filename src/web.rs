@@ -200,10 +200,25 @@ struct AuthPayload {
     password: String,
 }
 
+// Serialize expensive password operations on small hosts. Keep them off
+// the scheduler thread and retain compatibility with legacy salted hashes.
+static AUTH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn derive_password(password: String, salt: String) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        let mut out = [0; 32];
+        ring::pbkdf2::derive(ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            std::num::NonZeroU32::new(600_000).unwrap(),
+            salt.as_bytes(), password.as_bytes(), &mut out);
+        format!("pbkdf2:{salt}:{}", hex::encode(out))
+    }).await.ok()
+}
+
 async fn auth_setup(
     State(st): State<WebState>,
     Json(body): Json<AuthPayload>,
 ) -> impl IntoResponse {
+    let _auth = AUTH_LOCK.lock().await;
     if st
         .db
         .get_setting("auth_password_hash")
@@ -223,8 +238,9 @@ async fn auth_setup(
             Json(json!({ "error": "用户名不能为空或包含冒号，且密码长度至少 6 位" })),
         );
     }
-    let salt = random_hex(16);
-    let hash = format!("{salt}:{}", sha256_hex(&format!("{salt}:{}", body.password)));
+    let Some(hash) = derive_password(body.password, random_hex(16)).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"密码保存失败"})));
+    };
     if st.db.save_admin(user, &hash, &random_hex(32), true).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"初始化保存失败"})));
     }
@@ -240,6 +256,7 @@ async fn auth_login(
     headers: HeaderMap,
     Json(body): Json<AuthPayload>,
 ) -> impl IntoResponse {
+    let _auth = AUTH_LOCK.lock().await;
     let ip = headers
         .get("x-forwarded-for")
         .or_else(|| headers.get("x-real-ip"))
@@ -260,21 +277,32 @@ async fn auth_login(
         .flatten()
         .unwrap_or_default();
 
-    let parts: Vec<&str> = stored_hash.split(':').collect();
-    if parts.len() != 2 || body.username.trim() != stored_user {
+    if stored_user.is_empty() || body.username.trim() != stored_user {
         let _ = st.db.record_login(body.username.trim(), &ip, false);
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "用户名或密码错误" })),
         );
     }
-    let candidate = sha256_hex(&format!("{}:{}", parts[0], body.password));
-    if candidate != parts[1] {
+    let valid = match stored_hash.split(':').collect::<Vec<_>>().as_slice() {
+        ["pbkdf2", salt, _] => derive_password(body.password.clone(), salt.to_string()).await
+            .is_some_and(|value| value == stored_hash),
+        [salt, hash] => sha256_hex(&format!("{salt}:{}", body.password)) == *hash,
+        _ => false,
+    };
+    if !valid {
         let _ = st.db.record_login(&stored_user, &ip, false);
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "用户名或密码错误" })),
         );
+    }
+    if !stored_hash.starts_with("pbkdf2:") {
+        if let Some(hash) = derive_password(body.password, random_hex(16)).await {
+            if let Err(err) = st.db.set_setting("auth_password_hash", &hash) {
+                tracing::warn!(%err, "password upgrade failed");
+            }
+        }
     }
     let _ = st.db.record_login(&stored_user, &ip, true);
     let token = issue_token(&st.db, &stored_user);
@@ -289,6 +317,7 @@ async fn auth_change_password(
     headers: HeaderMap,
     Json(body): Json<AuthPayload>,
 ) -> impl IntoResponse {
+    let _auth = AUTH_LOCK.lock().await;
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
     }
@@ -300,8 +329,9 @@ async fn auth_change_password(
         )
             .into_response();
     }
-    let salt = random_hex(16);
-    let hash = format!("{salt}:{}", sha256_hex(&format!("{salt}:{}", body.password)));
+    let Some(hash) = derive_password(body.password, random_hex(16)).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
     if st.db.save_admin(user, &hash, &random_hex(32), false).is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
