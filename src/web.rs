@@ -165,6 +165,17 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/system/github-proxy", get(get_github_proxy).put(save_github_proxy))
         .route("/api/system/update/check", get(check_update))
         .fallback(static_handler)
+        .layer(axum::middleware::map_response(|mut response: Response| async move {
+            let headers = response.headers_mut();
+            headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+            headers.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
+            headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+            headers.insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+            headers.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
+            ));
+            response
+        }))
         .with_state(state)
 }
 
