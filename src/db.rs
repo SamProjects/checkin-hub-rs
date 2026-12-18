@@ -136,7 +136,7 @@ impl Database {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("failed to create data dir: {}", data_dir.display()))?;
         let db_path = data_dir.join("checkin.db");
-        let conn = Connection::open(&db_path)
+        let mut conn = Connection::open(&db_path)
             .with_context(|| format!("failed to open sqlite db: {}", db_path.display()))?;
         conn.execute_batch(
             "
@@ -218,6 +218,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN stagger_mins INTEGER NOT NULL DEFAULT 15", []);
         let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN selected_plugins_json TEXT NOT NULL DEFAULT '[]'", []);
 
+        crate::vault::attach(&mut conn, data_dir, false)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -433,7 +434,7 @@ impl Database {
     pub fn list_envs(&self) -> Result<Vec<DbEnvVar>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, value, remark, enabled, updated_at FROM env_vars ORDER BY name ASC, id ASC",
+            "SELECT id, name, unseal('env:'||name,value), remark, enabled, updated_at FROM env_vars ORDER BY name ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(DbEnvVar {
@@ -473,7 +474,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         if let Some(id) = id {
             let changed = conn.execute(
-                "UPDATE env_vars SET name=?1, value=COALESCE(?2,value), remark=?3, enabled=?4, updated_at=?5
+                "UPDATE env_vars SET name=?1, value=COALESCE(seal('env:'||?1,?2),value), remark=?3, enabled=?4, updated_at=?5
                  WHERE id=?6 AND (name=?1 OR ?2 IS NOT NULL)",
                 params![name, value, remark, enabled as i64, now, id],
             )?;
@@ -482,7 +483,7 @@ impl Database {
         } else {
             let value = value.context("请输入变量值")?;
             conn.execute(
-                "INSERT INTO env_vars (name, value, remark, enabled, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO env_vars (name, value, remark, enabled, updated_at) VALUES (?1, seal('env:'||?1,?2), ?3, ?4, ?5)",
                 params![name, value, remark, enabled as i64, now],
             )?;
             Ok(conn.last_insert_rowid())
@@ -595,7 +596,7 @@ impl Database {
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
+        let mut stmt = conn.prepare("SELECT unseal('setting:'||key,value) FROM settings WHERE key = ?1")?;
         let mut rows = stmt.query(params![key])?;
         if let Some(row) = rows.next()? {
             Ok(Some(row.get(0)?))
@@ -608,10 +609,10 @@ impl Database {
         let mut db = self.conn.lock().unwrap();
         let tx = db.transaction()?;
         if initial {
-            tx.execute("INSERT INTO settings (key,value) VALUES ('auth_password_hash',?1)", [hash])?;
+            tx.execute("INSERT INTO settings (key,value) VALUES ('auth_password_hash',seal('setting:auth_password_hash',?1))", [hash])?;
         }
         for (key, value) in [("auth_username", user), ("auth_password_hash", hash), ("auth_secret", secret)] {
-            tx.execute("INSERT OR REPLACE INTO settings (key,value) VALUES (?1,?2)", [key,value])?;
+            tx.execute("INSERT OR REPLACE INTO settings (key,value) VALUES (?1,seal('setting:'||?1,?2))", [key,value])?;
         }
         tx.commit()?;
         Ok(())
@@ -620,7 +621,7 @@ impl Database {
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+            "INSERT INTO settings (key, value) VALUES (?1, seal('setting:'||?1,?2))
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;

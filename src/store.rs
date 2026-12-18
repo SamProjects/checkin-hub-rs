@@ -16,6 +16,7 @@ impl KvStore {
             CREATE TABLE IF NOT EXISTS plugin_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY);",
         )?;
+        crate::vault::attach(&mut db, data_dir, true)?;
         let tx = db.transaction()?;
         if tx.execute(
             "INSERT OR IGNORE INTO store_migrations VALUES ('json-v1')",
@@ -29,7 +30,7 @@ impl KvStore {
                         .context("无法导入 store.json，请检查备份")?;
                 for (key, value) in values {
                     tx.execute(
-                        "INSERT OR IGNORE INTO plugin_kv VALUES (?1, ?2)",
+                        "INSERT OR IGNORE INTO plugin_kv VALUES (?1, seal('kv:'||?1,?2))",
                         params![key, value],
                     )?;
                 }
@@ -45,7 +46,7 @@ impl KvStore {
             .lock()
             .unwrap()
             .query_row(
-                "SELECT value FROM plugin_kv WHERE key=?1",
+                "SELECT unseal('kv:'||key,value) FROM plugin_kv WHERE key=?1",
                 [format!("{namespace}:{key}")],
                 |row| row.get(0),
             )
@@ -54,8 +55,8 @@ impl KvStore {
 
     pub fn set(&self, namespace: &str, key: &str, value: String) -> Result<()> {
         self.0.lock().unwrap().execute(
-            "INSERT INTO plugin_kv VALUES (?1, ?2)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
+            "INSERT INTO plugin_kv VALUES (?1, seal('kv:'||?1,?2))
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE unseal('kv:'||key,value)<>?2",
             params![format!("{namespace}:{key}"), value],
         )?;
         Ok(())

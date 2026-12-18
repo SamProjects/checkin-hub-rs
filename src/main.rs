@@ -7,6 +7,7 @@ mod privilege;
 mod runner;
 mod scheduler;
 mod store;
+mod vault;
 mod web;
 
 use anyhow::{anyhow, Result};
