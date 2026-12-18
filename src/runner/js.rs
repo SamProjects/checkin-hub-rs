@@ -152,6 +152,11 @@ pub async fn run_js_task(
         .to_path_buf();
 
     let runtime = AsyncRuntime::new()?;
+    runtime.set_memory_limit(4 * 1024 * 1024).await;
+    runtime.set_max_stack_size(256 * 1024).await;
+    let started = std::time::Instant::now();
+    let budget = Duration::from_secs(task.timeout_secs.unwrap_or(global.timeout_secs));
+    runtime.set_interrupt_handler(Some(Box::new(move || started.elapsed() >= budget))).await;
     let resolver = (
         BuiltinResolver::default(),
         FileResolver::default().with_path(plugin_dir.to_string_lossy().into_owned()),
@@ -209,7 +214,7 @@ pub async fn run_js_task(
                             builder = builder.body(body);
                         }
 
-                        let resp = builder
+                        let mut resp = builder
                             .send()
                             .await
                             .map_err(|e| rquickjs::Error::new_from_js_message("http", "response", e.to_string()))?;
@@ -221,10 +226,16 @@ pub async fn run_js_task(
                                 resp_headers.insert(k.to_string(), val.to_string());
                             }
                         }
-                        let body = resp
-                            .text()
-                            .await
-                            .map_err(|e| rquickjs::Error::new_from_js_message("http", "body", e.to_string()))?;
+                        let mut bytes = Vec::new();
+                        while let Some(chunk) = resp.chunk().await.map_err(|e|
+                            rquickjs::Error::new_from_js_message("http", "body", e.to_string()))? {
+                            if bytes.len() + chunk.len() > 1024 * 1024 {
+                                return Err(rquickjs::Error::new_from_js_message("http", "body", "响应超过 1 MiB"));
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        let body = String::from_utf8(bytes).unwrap_or_else(|e|
+                            String::from_utf8_lossy(e.as_bytes()).into_owned());
 
                         let out = HostHttpResponse {
                             status,
