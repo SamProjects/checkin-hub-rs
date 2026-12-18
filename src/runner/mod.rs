@@ -49,7 +49,7 @@ pub async fn execute_task(
             }
         };
 
-        let result = match timeout(task_timeout, fut).await {
+        let mut result = match timeout(task_timeout, fut).await {
             Ok(Ok(res)) => res,
             Ok(Err(err)) => CheckinResult {
                 account: label,
@@ -64,6 +64,7 @@ pub async fn execute_task(
                 details: None,
             },
         };
+        clean_result(&mut result, &account, task, env_map);
         results.push(result);
     }
 
@@ -92,4 +93,57 @@ pub fn format_notification(task_name: &str, results: &[CheckinResult]) -> (Strin
         }
     }
     (title, lines.join("\n"))
+}
+/// Remove exact account values, Cookie components and coalesced multi-account
+/// values before the same result is used by the CLI, HTTP, database and notifier.
+fn redact(text: &mut String, secret: &str) {
+    let mut mask = |value: &str| {
+        let value = value.trim();
+        if !value.is_empty() && text.contains(value) {
+            *text = text.replace(value, "[已隐藏]");
+        }
+    };
+    mask(secret);
+    for item in secret.split(['&', '\n', ';']) {
+        if item.len() >= 6 {
+            mask(item);
+        }
+        if let Some((_, value)) = item.split_once('=') {
+            if value.len() >= 6 {
+                mask(value);
+            }
+        }
+    }
+}
+
+fn clean_result(
+    result: &mut CheckinResult,
+    account: &HashMap<String, serde_json::Value>,
+    task: &TaskConfig,
+    env: &HashMap<String, String>,
+) {
+    let mut scrub = |value: &str| {
+        redact(&mut result.account, value);
+        redact(&mut result.summary, value);
+        if let Some(details) = &mut result.details {
+            redact(details, value);
+        }
+    };
+    for value in env.values().chain(task.env.values()) {
+        scrub(value);
+    }
+    for (name, value) in account {
+        if name != "remark" {
+            if let Some(s) = value.as_str() {
+                scrub(s);
+            }
+        }
+    }
+}
+
+#[test]
+fn redact_multi_account_and_cookie_values() {
+    let mut text = "Cookie fragment secret-token | account-second".to_string();
+    redact(&mut text, "sid=secret-token; id=123456&account-second");
+    assert_eq!(text, "Cookie fragment [已隐藏] | [已隐藏]");
 }

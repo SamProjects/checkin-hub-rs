@@ -233,7 +233,7 @@ pub async fn run_js_task(
                         let mut resp = builder
                             .send()
                             .await
-                            .map_err(|e| rquickjs::Error::new_from_js_message("http", "response", e.to_string()))?;
+                            .map_err(|e| rquickjs::Error::new_from_js_message("http", "response", e.without_url().to_string()))?;
                         let status = resp.status().as_u16();
                         let ok = resp.status().is_success();
                         let mut resp_headers = HashMap::new();
@@ -244,7 +244,7 @@ pub async fn run_js_task(
                         }
                         let mut bytes = Vec::new();
                         while let Some(chunk) = resp.chunk().await.map_err(|e|
-                            rquickjs::Error::new_from_js_message("http", "body", e.to_string()))? {
+                            rquickjs::Error::new_from_js_message("http", "body", e.without_url().to_string()))? {
                             if bytes.len() + chunk.len() > 1024 * 1024 {
                                 return Err(rquickjs::Error::new_from_js_message("http", "body", "响应超过 1 MiB"));
                             }
@@ -361,9 +361,12 @@ pub async fn run_js_task(
 
         // Log binding
         let log_task = task_name.clone();
+        let log_values: Vec<String> = scoped.values().map(|v| (*v).clone())
+            .chain(account.values().filter_map(|v| v.as_str().map(str::to_owned))).collect();
         globals.set(
             "__host_log",
-            Function::new(qctx.clone(), move |level: String, msg: String| {
+            Function::new(qctx.clone(), move |level: String, mut msg: String| {
+                for value in &log_values { super::redact(&mut msg, value); }
                 match level.as_str() {
                     "warn" => warn!(task = %log_task, "{msg}"),
                     "error" => error!(task = %log_task, "{msg}"),
