@@ -392,7 +392,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT INTO run_logs (task_id, task_name, ok, duration_ms, summary, output, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             VALUES (?1, ?2, ?3, ?4, seal('summary:'||?7,?5), seal('output:'||?7,?6), ?7)",
             params![task_id, task_name, ok as i64, duration_ms, summary, output, now],
         )?;
         let status = if ok { "ok" } else { "fail" };
@@ -415,18 +415,20 @@ impl Database {
         let mut logs = Vec::new();
         if let Some(name) = task_name {
             let mut stmt = conn.prepare(
-                "SELECT id, task_id, task_name, ok, duration_ms, summary, output, created_at
+                "SELECT id, task_id, task_name, ok, duration_ms, unseal('summary:'||created_at,summary),
+                 unseal('output:'||created_at,output), created_at
                  FROM run_logs WHERE task_name = ?1 ORDER BY id DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![name, limit], map_log)?;
-            logs.extend(rows.filter_map(|r| r.ok()));
+            logs.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, task_id, task_name, ok, duration_ms, summary, output, created_at
+                "SELECT id, task_id, task_name, ok, duration_ms, unseal('summary:'||created_at,summary),
+                 unseal('output:'||created_at,output), created_at
                  FROM run_logs ORDER BY id DESC LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![limit], map_log)?;
-            logs.extend(rows.filter_map(|r| r.ok()));
+            logs.extend(rows.collect::<rusqlite::Result<Vec<_>>>()?);
         }
         Ok(logs)
     }
@@ -555,7 +557,8 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
         conn.execute(
-            "INSERT INTO login_logs (username, ip, ok, created_at) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO login_logs (username, ip, ok, created_at)
+             VALUES (seal('login:'||?4,?1), seal('ip:'||?4,?2), ?3, ?4)",
             params![username, ip, ok as i64, now],
         )?;
         Ok(())
@@ -564,7 +567,7 @@ impl Database {
     pub fn list_login_logs(&self, limit: i64) -> Result<Vec<DbLoginLog>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, username, ip, ok, created_at FROM login_logs ORDER BY id DESC LIMIT ?1",
+            "SELECT id, unseal('login:'||created_at,username), unseal('ip:'||created_at,ip), ok, created_at FROM login_logs ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit], |r| {
             Ok(DbLoginLog {

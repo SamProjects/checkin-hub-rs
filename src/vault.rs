@@ -116,7 +116,11 @@ pub fn attach(db: &mut Connection, dir: &Path, kv: bool) -> Result<()> {
         } else {
             tx.execute_batch(
                 "UPDATE env_vars SET value=seal('env:'||name,value);
-                UPDATE settings SET value=seal('setting:'||key,value);",
+                UPDATE settings SET value=seal('setting:'||key,value);
+                UPDATE run_logs SET summary=seal('summary:'||created_at,summary),
+                                    output=seal('output:'||created_at,output);
+                UPDATE login_logs SET username=seal('login:'||created_at,username),
+                                      ip=seal('ip:'||created_at,ip);",
             )?;
         }
         tx.execute(
@@ -130,7 +134,6 @@ pub fn attach(db: &mut Connection, dir: &Path, kv: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     #[test]
     fn credentials_require_the_original_key() {
