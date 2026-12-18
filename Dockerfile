@@ -23,12 +23,12 @@ WORKDIR /app
 
 COPY --from=rust-builder /app/target/release/checkin-hub-rs /usr/local/bin/checkin-hub-rs
 COPY config.example.toml /app/config.example.toml
-COPY plugins /app/plugins
-
-RUN printf '#!/bin/sh\nif [ ! -f /app/config.toml ]; then\n  cp /app/config.example.toml /app/config.toml\nfi\nexec checkin-hub-rs -c /app/config.toml daemon --host 0.0.0.0 --port 5700\n' > /app/entrypoint.sh && chmod +x /app/entrypoint.sh
+COPY --chown=10001:10001 plugins /app/plugins
+RUN mkdir -p /app/data /app/plugins && chown 10001:10001 /app/data /app/plugins && \
+    cp /app/config.example.toml /app/config.toml
 
 ENV TZ=Asia/Shanghai
 EXPOSE 5700
 VOLUME ["/app/data", "/app/plugins"]
-
-ENTRYPOINT ["/app/entrypoint.sh"]
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/checkin-hub-rs", "-c", "/app/config.toml", "daemon", "--host", "0.0.0.0", "--port", "5700"]
