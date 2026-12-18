@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, NotifyConfig, TaskConfig, TaskType};
 use anyhow::{Context, Result};
-use chrono::{Duration, Utc};
+use chrono::{Duration, Utc, TimeZone};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -590,19 +590,28 @@ impl Database {
             .unwrap_or_else(|| fallback.clone())
     }
 
-    pub fn dashboard_stats(&self) -> Result<DashboardStats> {
+    pub fn dashboard_stats(&self, tz: chrono_tz::Tz) -> Result<DashboardStats> {
         let tasks = self.list_tasks()?;
         let total_tasks = tasks.len() as i64;
         let enabled_tasks = tasks.iter().filter(|t| t.enabled).count() as i64;
         let disabled_tasks = total_tasks - enabled_tasks;
 
         let conn = self.conn.lock().unwrap();
-        let today_prefix = Utc::now().format("%Y-%m-%d").to_string();
+        let today = Utc::now().with_timezone(&tz).date_naive();
+        let boundary = |date: chrono::NaiveDate| -> Result<String> {
+            let midnight = date.and_time(chrono::NaiveTime::MIN);
+            let start = (0..=1440).find_map(|minute| {
+                tz.from_local_datetime(&(midnight + Duration::minutes(minute))).earliest()
+            }).context("invalid day boundary")?;
+            Ok(start.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%S").to_string())
+        };
+        let start = boundary(today)?;
+        let end = boundary(today + Duration::days(1))?;
 
         let (today_runs, today_success, avg_duration_ms): (i64, i64, f64) = conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(ok), 0), COALESCE(AVG(duration_ms), 0.0)
-             FROM run_logs WHERE substr(created_at, 1, 10) = ?1",
-            params![today_prefix],
+             FROM run_logs WHERE created_at >= ?1 AND created_at < ?2",
+            params![start, end],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let today_failed = today_runs - today_success;
@@ -615,13 +624,11 @@ impl Database {
         // 7-day trend
         let mut trend_7d = Vec::with_capacity(7);
         for days_ago in (0..7).rev() {
-            let day = (Utc::now() - Duration::days(days_ago))
-                .format("%Y-%m-%d")
-                .to_string();
-            let short = day[5..10].to_string();
+            let day = today - Duration::days(days_ago);
+            let short = day.format("%m-%d").to_string();
             let (total, success): (i64, i64) = conn.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(ok), 0) FROM run_logs WHERE substr(created_at, 1, 10) = ?1",
-                params![day],
+                "SELECT COUNT(*), COALESCE(SUM(ok), 0) FROM run_logs WHERE created_at >= ?1 AND created_at < ?2",
+                params![boundary(day)?, boundary(day + Duration::days(1))?],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             trend_7d.push(DailyTrend {
@@ -635,11 +642,11 @@ impl Database {
         // Top 5 duration today
         let mut stmt = conn.prepare(
             "SELECT task_name, AVG(duration_ms) as avg_ms, MAX(duration_ms) as max_ms
-             FROM run_logs WHERE substr(created_at, 1, 10) = ?1
+             FROM run_logs WHERE created_at >= ?1 AND created_at < ?2
              GROUP BY task_name ORDER BY avg_ms DESC LIMIT 5",
         )?;
         let top_duration: Vec<TopDurationItem> = stmt
-            .query_map(params![today_prefix], |r| {
+            .query_map(params![start, end], |r| {
                 Ok(TopDurationItem {
                     task_name: r.get(0)?,
                     avg_ms: r.get(1)?,
@@ -652,11 +659,11 @@ impl Database {
         // Top 5 runs today
         let mut stmt = conn.prepare(
             "SELECT task_name, COUNT(*) as cnt, AVG(duration_ms) as avg_ms, (CAST(SUM(ok) AS REAL) / COUNT(*)) * 100.0
-             FROM run_logs WHERE substr(created_at, 1, 10) = ?1
+             FROM run_logs WHERE created_at >= ?1 AND created_at < ?2
              GROUP BY task_name ORDER BY cnt DESC LIMIT 5",
         )?;
         let top_runs: Vec<TopRunsItem> = stmt
-            .query_map(params![today_prefix], |r| {
+            .query_map(params![start, end], |r| {
                 Ok(TopRunsItem {
                     task_name: r.get(0)?,
                     count: r.get(1)?,
@@ -686,8 +693,8 @@ impl Database {
             for name in &names {
                 if let Ok((c, o, d)) = conn.query_row(
                     "SELECT COUNT(*), COALESCE(SUM(ok), 0), COALESCE(SUM(duration_ms), 0.0)
-                     FROM run_logs WHERE task_name = ?1 AND substr(created_at, 1, 10) = ?2",
-                    params![name, today_prefix],
+                     FROM run_logs WHERE task_name = ?1 AND created_at >= ?2 AND created_at < ?3",
+                    params![name, start, end],
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?)),
                 ) {
                     runs_sum += c;

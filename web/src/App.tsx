@@ -348,7 +348,7 @@ export default function App() {
               <KpiCard label="总任务" value={dashboard.total_tasks} icon={<Layers size={17} />} />
               <KpiCard label="已启用" value={dashboard.enabled_tasks} icon={<CheckCircle2 size={17} />} tone="accent" />
               <KpiCard label="今日执行" value={dashboard.today_runs} icon={<Zap size={17} />} tone="accent" />
-              <KpiCard label="成功率" value={`${dashboard.success_rate.toFixed(1)}%`} icon={<CheckCircle2 size={17} />} tone="success" />
+              <KpiCard label="成功率" value={dashboard.today_runs ? `${dashboard.success_rate.toFixed(1)}%` : "—"} icon={<CheckCircle2 size={17} />} tone="success" />
               <KpiCard label="今日成功" value={dashboard.today_success} icon={<CheckCircle2 size={17} />} tone="success" />
               <KpiCard label="今日失败" value={dashboard.today_failed} icon={<XCircle size={17} />} tone={dashboard.today_failed > 0 ? "danger" : undefined} />
               <KpiCard label="平均耗时" value={fmtMs(dashboard.avg_duration_ms)} icon={<Timer size={17} />} />

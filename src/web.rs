@@ -300,7 +300,7 @@ async fn get_dashboard(State(st): State<WebState>, headers: HeaderMap) -> impl I
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
     }
-    match st.db.dashboard_stats() {
+    match st.db.dashboard_stats(st.config.global.timezone.parse().unwrap_or(chrono_tz::UTC)) {
         Ok(stats) => Json(stats).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
