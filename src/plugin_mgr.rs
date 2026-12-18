@@ -212,3 +212,22 @@ pub async fn add_plugin_from_url(
 
     write_script(plugins_dir, &filename, &body)
 }
+
+#[test]
+fn script_tree_accepts_only_regular_js_entries() {
+    let root = std::env::temp_dir().join(format!("checkin-scripts-{}", rand::random::<u64>()));
+    std::fs::create_dir(&root).unwrap();
+    let path = write_script(&root, "sample/demo.js", "export function run() {}").unwrap();
+    assert_eq!(path, root.join("sample").join("demo.js"));
+    assert_eq!(list_plugins(&root).unwrap().len(), 1);
+    for invalid in ["/demo.js", "../demo.js", "sample/../demo.js", "demo.txt", ".hidden.js"] {
+        assert!(script_path(&root, invalid).is_err());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("sample"), root.join("alias")).unwrap();
+        assert!(script_path(&root, "alias/demo.js").is_err());
+        assert_eq!(list_plugins(&root).unwrap().len(), 1);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
