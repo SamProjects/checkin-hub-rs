@@ -257,35 +257,41 @@ impl Database {
             "SELECT id, name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, last_run_at, last_status, last_duration_ms, created_at
              FROM tasks ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            let args_json: String = r.get(6)?;
-            let args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
-            Ok(DbTask {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                enabled: r.get::<_, i64>(2)? != 0,
-                task_type: r.get(3)?,
-                plugin: r.get(4)?,
-                command: r.get(5)?,
-                args,
-                cron: r.get(7)?,
-                jitter_secs: r.get(8)?,
-                jitter_unit: r.get(9)?,
-                timeout_secs: r.get(10)?,
-                labels: r.get(11)?,
-                subscription_name: r.get(12)?,
-                last_run_at: r.get(13)?,
-                last_status: r.get(14)?,
-                last_duration_ms: r.get(15)?,
-                created_at: r.get(16)?,
-            })
-        })?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        let rows = stmt.query_map([], Self::map_task)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn map_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<DbTask> {
+        let args_json: String = r.get(6)?;
+        let args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
+        Ok(DbTask {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            enabled: r.get::<_, i64>(2)? != 0,
+            task_type: r.get(3)?,
+            plugin: r.get(4)?,
+            command: r.get(5)?,
+            args,
+            cron: r.get(7)?,
+            jitter_secs: r.get(8)?,
+            jitter_unit: r.get(9)?,
+            timeout_secs: r.get(10)?,
+            labels: r.get(11)?,
+            subscription_name: r.get(12)?,
+            last_run_at: r.get(13)?,
+            last_status: r.get(14)?,
+            last_duration_ms: r.get(15)?,
+            created_at: r.get(16)?,
+        })
     }
 
     pub fn get_task(&self, id: i64) -> Result<Option<DbTask>> {
-        let tasks = self.list_tasks()?;
-        Ok(tasks.into_iter().find(|t| t.id == id))
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT id, name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, last_run_at, last_status, last_duration_ms, created_at
+             FROM tasks WHERE id = ?1", [id], Self::map_task
+        ).optional()?)
     }
 
     #[allow(clippy::too_many_arguments)]
