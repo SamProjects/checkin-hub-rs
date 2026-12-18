@@ -47,6 +47,7 @@ pub struct DbSubscription {
     pub auto_add_cron: bool,
     pub batch_size: i64,
     pub stagger_mins: i64,
+    pub selected_plugins: Vec<String>,
     pub last_sync_at: Option<String>,
     pub last_status: Option<String>,
 }
@@ -208,6 +209,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN auto_add_cron INTEGER NOT NULL DEFAULT 1", []);
         let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 2", []);
         let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN stagger_mins INTEGER NOT NULL DEFAULT 15", []);
+        let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN selected_plugins_json TEXT NOT NULL DEFAULT '[]'", []);
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -464,9 +466,11 @@ impl Database {
     pub fn list_subscriptions(&self) -> Result<Vec<DbSubscription>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, url, enabled, auto_add_cron, batch_size, stagger_mins, last_sync_at, last_status FROM subscriptions ORDER BY id ASC",
+            "SELECT id, name, url, enabled, auto_add_cron, batch_size, stagger_mins, selected_plugins_json, last_sync_at, last_status FROM subscriptions ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
+            let sel_json: String = r.get(7)?;
+            let selected_plugins: Vec<String> = serde_json::from_str(&sel_json).unwrap_or_default();
             Ok(DbSubscription {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -475,8 +479,9 @@ impl Database {
                 auto_add_cron: r.get::<_, i64>(4)? != 0,
                 batch_size: r.get(5)?,
                 stagger_mins: r.get(6)?,
-                last_sync_at: r.get(7)?,
-                last_status: r.get(8)?,
+                selected_plugins,
+                last_sync_at: r.get(8)?,
+                last_status: r.get(9)?,
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
@@ -492,20 +497,22 @@ impl Database {
         auto_add_cron: bool,
         batch_size: i64,
         stagger_mins: i64,
+        selected_plugins: &[String],
     ) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         let batch_size = batch_size.max(1);
         let stagger_mins = stagger_mins.max(0);
+        let sel_json = serde_json::to_string(selected_plugins)?;
         if let Some(id) = id {
             conn.execute(
-                "UPDATE subscriptions SET name=?1, url=?2, enabled=?3, auto_add_cron=?4, batch_size=?5, stagger_mins=?6 WHERE id=?7",
-                params![name, url, enabled as i64, auto_add_cron as i64, batch_size, stagger_mins, id],
+                "UPDATE subscriptions SET name=?1, url=?2, enabled=?3, auto_add_cron=?4, batch_size=?5, stagger_mins=?6, selected_plugins_json=?7 WHERE id=?8",
+                params![name, url, enabled as i64, auto_add_cron as i64, batch_size, stagger_mins, sel_json, id],
             )?;
             Ok(id)
         } else {
             conn.execute(
-                "INSERT INTO subscriptions (name, url, enabled, auto_add_cron, batch_size, stagger_mins) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![name, url, enabled as i64, auto_add_cron as i64, batch_size, stagger_mins],
+                "INSERT INTO subscriptions (name, url, enabled, auto_add_cron, batch_size, stagger_mins, selected_plugins_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![name, url, enabled as i64, auto_add_cron as i64, batch_size, stagger_mins, sel_json],
             )?;
             Ok(conn.last_insert_rowid())
         }

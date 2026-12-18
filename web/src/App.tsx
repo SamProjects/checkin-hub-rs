@@ -70,7 +70,8 @@ export default function App() {
   const [logModal, setLogModal] = useState<{ title: string; body: string } | null>(null);
 
   // Forms
-  const [subForm, setSubForm] = useState({ name: "", url: "", batch_size: 2, stagger_mins: 15 });
+  const [subForm, setSubForm] = useState<{ id?: number; name: string; url: string; batch_size: number; stagger_mins: number; selected_plugins: string[] }>({ name: "", url: "", batch_size: 2, stagger_mins: 15, selected_plugins: [] });
+  const [discoveredPlugins, setDiscoveredPlugins] = useState<{ id: string; file_count: number }[]>([]);
   const [pwdForm, setPwdForm] = useState({ username: "admin", password: "" });
   const [notifyForm, setNotifyForm] = useState<Record<string, string>>({});
 
@@ -428,18 +429,30 @@ export default function App() {
             </div>
             <div className="card table-wrap">
               <table>
-                <thead><tr><th>订阅名</th><th>脚本 / 清单 URL</th><th>分批错峰</th><th>上次同步</th><th>状态</th><th>操作</th></tr></thead>
+                <thead><tr><th>订阅名</th><th>脚本 / 清单 URL</th><th>已选插件</th><th>分批错峰</th><th>状态</th><th>操作</th></tr></thead>
                 <tbody>
                   {subs.length ? subs.map(s => (
                     <tr key={s.id}>
                       <td><strong>{s.name}</strong></td>
-                      <td className="mono" style={{ maxWidth: 340, overflow: "hidden", textOverflow: "ellipsis" }}>{s.url}</td>
-                      <td><span className="badge accent mono">每 {s.batch_size} 个错峰 {s.stagger_mins}m</span></td>
-                      <td className="mono">{s.last_sync_at ? s.last_sync_at.slice(0, 19).replace("T", " ") : "-"}</td>
+                      <td className="mono" style={{ maxWidth: 280, overflow: "hidden", textOverflow: "ellipsis" }}>{s.url}</td>
+                      <td>
+                        {s.selected_plugins?.length
+                          ? s.selected_plugins.map((p: string) => <span key={p} className="badge accent mono" style={{ marginRight: 4 }}>{p}</span>)
+                          : <span className="badge neutral">全部</span>}
+                      </td>
+                      <td><span className="badge neutral mono">每 {s.batch_size} 个错峰 {s.stagger_mins}m</span></td>
                       <td>{s.last_status || "-"}</td>
                       <td style={{ display: "flex", gap: 6 }}>
                         <button className="btn sm primary" onClick={async () => { toast("正在同步..."); const r = await api(`/api/subscriptions/${s.id}/sync`, { method: "POST" }); toast(r.status); loadSubs(); }}><RefreshCw size={12} /> 同步</button>
-                        <button className="btn sm icon-only" onClick={() => { setSubForm({ id: s.id, name: s.name, url: s.url, batch_size: s.batch_size, stagger_mins: s.stagger_mins } as any); setSubModal(true); }} title="编辑"><Pencil size={13} /></button>
+                        <button className="btn sm" onClick={async () => {
+                          setSubForm({ id: s.id, name: s.name, url: s.url, batch_size: s.batch_size, stagger_mins: s.stagger_mins, selected_plugins: s.selected_plugins || [] });
+                          setDiscoveredPlugins([]);
+                          setSubModal(true);
+                          try {
+                            const d = await api("/api/subscriptions/discover", { method: "POST", body: JSON.stringify({ url: s.url }) });
+                            setDiscoveredPlugins(d.plugins || []);
+                          } catch (_) {}
+                        }}>选择插件</button>
                         <button className="btn sm danger icon-only" onClick={async () => { await api(`/api/subscriptions/${s.id}`, { method: "DELETE" }); loadSubs(); }}><Trash2 size={13} /></button>
                       </td>
                     </tr>
@@ -765,21 +778,67 @@ export default function App() {
         )}
       </Modal>
 
-      <Modal open={subModal} title={(subForm as any).id ? "编辑订阅" : "添加插件订阅"} onClose={() => { setSubModal(false); setSubForm({ name: "", url: "", batch_size: 2, stagger_mins: 15 }); }}>
+      <Modal open={subModal} title={subForm.id ? "编辑订阅 / 选择插件" : "添加插件订阅"} onClose={() => { setSubModal(false); setDiscoveredPlugins([]); setSubForm({ name: "", url: "", batch_size: 2, stagger_mins: 15, selected_plugins: [] }); }}>
         <form onSubmit={async e => {
           e.preventDefault();
-          const editId = (subForm as any).id;
-          await api(editId ? `/api/subscriptions/${editId}` : "/api/subscriptions", {
+          const editId = subForm.id;
+          const res = await api(editId ? `/api/subscriptions/${editId}` : "/api/subscriptions", {
             method: editId ? "PUT" : "POST",
             body: JSON.stringify({ ...subForm, auto_add_cron: true }),
           });
+          const savedId = editId || res.id;
           setSubModal(false);
-          setSubForm({ name: "", url: "", batch_size: 2, stagger_mins: 15 });
-          toast(editId ? "订阅已更新" : "订阅已添加");
+          setDiscoveredPlugins([]);
+          setSubForm({ name: "", url: "", batch_size: 2, stagger_mins: 15, selected_plugins: [] });
+          toast(editId ? "已更新，正在同步所选插件..." : "订阅已添加，正在同步...");
+          try {
+            const sr = await api(`/api/subscriptions/${savedId}/sync`, { method: "POST" });
+            toast(sr.status || "同步完成");
+          } catch (err: any) { toast(err.message); }
           loadSubs();
         }}>
-          <div className="field"><label>订阅名称</label><input type="text" value={subForm.name} onChange={e => setSubForm({ ...subForm, name: e.target.value })} required placeholder="什么值得买" /></div>
-          <div className="field"><label>GitHub 仓库地址 / 清单 .json / 单脚本 .js URL</label><input type="text" value={subForm.url} onChange={e => setSubForm({ ...subForm, url: e.target.value })} required placeholder="https://github.com/SamProjects/checkin-hub-rs" /></div>
+          <div className="field"><label>订阅名称</label><input type="text" value={subForm.name} onChange={e => setSubForm({ ...subForm, name: e.target.value })} required placeholder="checkin-hub-rs-plugins" /></div>
+          <div className="field">
+            <label>GitHub 仓库地址 / 清单 .json / 单脚本 .js URL</label>
+            <div style={{ display: "flex", gap: 6 }}>
+              <input type="text" value={subForm.url} onChange={e => setSubForm({ ...subForm, url: e.target.value })} required placeholder="https://github.com/SamProjects/checkin-hub-rs-plugins" />
+              <button type="button" className="btn sm" style={{ whiteSpace: "nowrap" }} onClick={async () => {
+                if (!subForm.url.trim()) return toast("请先输入仓库 URL");
+                toast("正在扫描仓库插件...");
+                try {
+                  const d = await api("/api/subscriptions/discover", { method: "POST", body: JSON.stringify({ url: subForm.url.trim() }) });
+                  setDiscoveredPlugins(d.plugins || []);
+                  toast(d.plugins?.length ? `发现 ${d.plugins.length} 个插件文件夹` : "未检测到多插件文件夹（将同步全部脚本）");
+                } catch (err: any) { toast(err.message); }
+              }}>扫描插件</button>
+            </div>
+          </div>
+          {discoveredPlugins.length > 0 && (
+            <div className="field">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <label style={{ margin: 0 }}>勾选要订阅的插件（不勾选则默认全部）</label>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button type="button" className="btn sm" onClick={() => setSubForm(f => ({ ...f, selected_plugins: discoveredPlugins.map(p => p.id) }))}>全选</button>
+                  <button type="button" className="btn sm" onClick={() => setSubForm(f => ({ ...f, selected_plugins: [] }))}>清空</button>
+                </div>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 6, padding: 10, background: "var(--surface-subtle)", borderRadius: 8 }}>
+                {discoveredPlugins.map(p => {
+                  const checked = subForm.selected_plugins.includes(p.id);
+                  return (
+                    <label key={p.id} style={{ display: "flex", alignItems: "center", gap: 6, margin: 0, cursor: "pointer", fontSize: 13, fontWeight: 500 }}>
+                      <input type="checkbox" checked={checked} onChange={() => setSubForm(f => ({
+                        ...f,
+                        selected_plugins: checked ? f.selected_plugins.filter(x => x !== p.id) : [...f.selected_plugins, p.id],
+                      }))} />
+                      <span className="mono">{p.id}</span>
+                      <span style={{ fontSize: 11, color: "var(--muted)" }}>({p.file_count} 文件)</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
           <div className="field"><label>分批次错峰执行设置（每批任务数 / 错峰分钟）</label>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
               <input type="number" min={1} value={subForm.batch_size} onChange={e => setSubForm({ ...subForm, batch_size: Number(e.target.value) })} placeholder="每批任务数" />
@@ -788,7 +847,7 @@ export default function App() {
           </div>
           <div className="modal-foot">
             <button type="button" className="btn" onClick={() => setSubModal(false)}>取消</button>
-            <button type="submit" className="btn primary">保存</button>
+            <button type="submit" className="btn primary">保存并同步</button>
           </div>
         </form>
       </Modal>

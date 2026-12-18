@@ -115,6 +115,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/envs", get(list_envs).post(create_env))
         .route("/api/envs/{id}", put(update_env).delete(delete_env))
         .route("/api/subscriptions", get(list_subs).post(create_sub))
+        .route("/api/subscriptions/discover", post(discover_sub_plugins))
         .route("/api/subscriptions/{id}", put(update_sub).delete(delete_sub))
         .route("/api/subscriptions/{id}/sync", post(sync_sub))
         .route("/api/scripts", get(list_scripts).post(save_script))
@@ -614,6 +615,8 @@ struct SubPayload {
     batch_size: i64,
     #[serde(default = "default_stagger_mins")]
     stagger_mins: i64,
+    #[serde(default)]
+    selected_plugins: Vec<String>,
 }
 
 fn default_batch_size() -> i64 {
@@ -621,6 +624,92 @@ fn default_batch_size() -> i64 {
 }
 fn default_stagger_mins() -> i64 {
     15
+}
+
+#[derive(Deserialize)]
+struct DiscoverPayload {
+    url: String,
+}
+
+async fn discover_sub_plugins(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<DiscoverPayload>,
+) -> impl IntoResponse {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    let Some((owner, repo)) = parse_github_repo(&body.url) else {
+        return Json(json!({ "is_multi_plugin": false, "plugins": [] })).into_response();
+    };
+    let client = reqwest::Client::builder()
+        .user_agent("checkin-hub-rs")
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let tree_url = format!("https://api.github.com/repos/{owner}/{repo}/git/trees/HEAD?recursive=1");
+    let resp = match client.get(&tree_url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("扫描仓库失败: HTTP {}", r.status()) })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("扫描仓库网络异常: {e}") })),
+            )
+                .into_response();
+        }
+    };
+    let v: serde_json::Value = resp.json().await.unwrap_or_default();
+    let paths: Vec<String> = v["tree"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|item| item["type"].as_str() == Some("blob"))
+                .filter_map(|item| item["path"].as_str().map(|s| s.to_string()))
+                .filter(|p| p.ends_with(".js"))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let has_plugins_dir = paths.iter().any(|p| p.starts_with("plugins/"));
+    let mut folder_counts: HashMap<String, usize> = HashMap::new();
+    let mut root_js_count = 0usize;
+
+    for p in paths {
+        let rel = if has_plugins_dir {
+            match p.strip_prefix("plugins/") {
+                Some(r) => r,
+                None => continue,
+            }
+        } else {
+            p.as_str()
+        };
+        if let Some((folder, _rest)) = rel.split_once('/') {
+            *folder_counts.entry(folder.to_string()).or_insert(0) += 1;
+        } else {
+            root_js_count += 1;
+        }
+    }
+
+    // If there are multiple top-level folders (and no root .js files, or >=2 plugin folders), treat as multi-plugin repo
+    let mut plugins: Vec<serde_json::Value> = folder_counts
+        .into_iter()
+        .map(|(id, count)| json!({ "id": id, "file_count": count }))
+        .collect();
+    plugins.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+
+    let is_multi_plugin = plugins.len() >= 2 || (plugins.len() == 1 && root_js_count == 0);
+    Json(json!({
+        "is_multi_plugin": is_multi_plugin,
+        "plugins": plugins,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -668,6 +757,7 @@ async fn create_sub(
         body.auto_add_cron,
         body.batch_size,
         body.stagger_mins,
+        &body.selected_plugins,
     ) {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(err) => (
@@ -695,6 +785,7 @@ async fn update_sub(
         body.auto_add_cron,
         body.batch_size,
         body.stagger_mins,
+        &body.selected_plugins,
     ) {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(err) => (
@@ -776,11 +867,22 @@ async fn sync_sub(
                         .unwrap_or_default();
 
                     let has_plugins_dir = paths.iter().any(|p| p.starts_with("plugins/"));
-                    let target_paths: Vec<String> = if has_plugins_dir {
+                    let mut target_paths: Vec<String> = if has_plugins_dir {
                         paths.into_iter().filter(|p| p.starts_with("plugins/")).collect()
                     } else {
                         paths
                     };
+
+                    if !sub.selected_plugins.is_empty() {
+                        target_paths.retain(|p| {
+                            let rel = p.strip_prefix("plugins/").unwrap_or(p);
+                            if let Some((folder, _)) = rel.split_once('/') {
+                                sub.selected_plugins.iter().any(|sel| sel == folder)
+                            } else {
+                                false
+                            }
+                        });
+                    }
 
                     let total_files = target_paths.len();
                     let mut downloaded = 0usize;
@@ -825,10 +927,10 @@ async fn sync_sub(
                         }
                         if std::fs::write(&dest, &content).is_ok() {
                             downloaded += 1;
-                            // Only top-level .js files with `export async function run` become scheduled subtasks
+                            // Any .js file exporting `run` becomes a scheduled subtask; helper modules are downloaded only
                             if sub.auto_add_cron
-                                && !local_rel.contains('/')
-                                && content.contains("function run")
+                                && (content.contains("export async function run")
+                                    || content.contains("export function run"))
                             {
                                 let stem = local_rel.trim_end_matches(".js");
                                 let plugin_name = format!("{repo}/{stem}");
