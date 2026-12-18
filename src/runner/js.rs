@@ -171,7 +171,7 @@ pub async fn run_js_task(
     let store_ns = plugin_name.to_string();
     let task_name = task.name.clone();
     let account_json = serde_json::to_string(account)?;
-    let meta = crate::plugin_mgr::parse_meta(&plugin_path, plugin_name.to_owned());
+    let meta = crate::plugin_mgr::parse_source(&plugin_path, plugin_name.to_owned(), &plugin_source);
     let mut scoped = std::collections::BTreeMap::new();
     for field in &meta.fields {
         if let Some(value) = env_map.get(field) {

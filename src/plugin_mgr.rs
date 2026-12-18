@@ -41,7 +41,7 @@ fn collect_plugins(root: &Path, dir: &Path, out: &mut Vec<PluginMeta>) -> Result
                 .with_extension("")
                 .to_string_lossy()
                 .replace('\\', "/");
-            let mut meta = parse_meta(&path, rel_name.clone());
+            let mut meta = parse_source(&path, rel_name.clone(), &content);
             meta.name = rel_name;
             out.push(meta);
         }
@@ -52,6 +52,10 @@ fn collect_plugins(root: &Path, dir: &Path, out: &mut Vec<PluginMeta>) -> Result
 /// Parse `@name`, `@title`, `@cron`, `@fields`, `@url`, `@guide`, `@snippet` from header comments of a JS plugin.
 pub fn parse_meta(path: &Path, fallback_name: String) -> PluginMeta {
     let content = std::fs::read_to_string(path).unwrap_or_default();
+    parse_source(path, fallback_name, &content)
+}
+
+pub fn parse_source(path: &Path, fallback_name: String, content: &str) -> PluginMeta {
     let mut name = fallback_name.clone();
     let mut title = fallback_name;
     let mut cron = None;
