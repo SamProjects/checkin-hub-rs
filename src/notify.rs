@@ -227,7 +227,7 @@ impl Notifier {
                 match req.send().await {
                     Ok(r) if r.status().is_success() => info!(channel = "Ntfy", "notification sent"),
                     Ok(r) => error!(channel = "Ntfy", status = %r.status(), "notification failed"),
-                    Err(e) => error!(channel = "Ntfy", error = %e, "notification error"),
+                    Err(e) => error!(channel = "Ntfy", error = %e.without_url(), "notification error"),
                 }
             }
         }
@@ -281,11 +281,10 @@ impl Notifier {
             }
             Ok(resp) => {
                 let status = resp.status();
-                let text = resp.text().await.unwrap_or_default();
-                error!(channel, %status, body = %text, "notification failed");
+                error!(channel, %status, "notification failed");
             }
             Err(err) => {
-                error!(channel, error = %err, "notification request error");
+                error!(channel, error = %err.without_url(), "notification request error");
             }
         }
     }
