@@ -28,7 +28,7 @@ pub async fn run_exec_task(
         .ok_or_else(|| anyhow!("exec task '{}' is missing 'command'", task.name))?;
 
     let mut cmd = Command::new(command);
-    cmd.args(&task.args);
+    cmd.kill_on_drop(true).args(&task.args);
     if let Some(dir) = &task.workdir {
         cmd.current_dir(dir);
     }
