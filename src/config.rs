@@ -289,3 +289,23 @@ impl AppConfig {
         Ok(cfg)
     }
 }
+
+#[test]
+fn exec_authorization_requires_an_enabled_local_command_line() {
+    let path = if cfg!(windows) { r"C:\tools\demo.exe" } else { "/opt/tools/demo" };
+    let mut cfg: AppConfig = toml::from_str(&format!(r#"
+        [[tasks]]
+        type="exec"
+        name="sample"
+        command='{path}'
+        args=["status"]
+        cron="0 8 * * *"
+    "#)).unwrap();
+    let args = vec!["status".to_owned()];
+    assert!(cfg.permits_exec("sample", Some(path), &args));
+    assert!(!cfg.permits_exec("sample", Some(path), &[]));
+    assert!(!cfg.permits_exec("other", Some(path), &args));
+    assert!(!cfg.permits_exec("sample", Some("demo"), &args));
+    cfg.tasks[0].enabled = false;
+    assert!(!cfg.permits_exec("sample", Some(path), &args));
+}
