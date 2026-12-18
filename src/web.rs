@@ -671,7 +671,7 @@ async fn list_envs(State(st): State<WebState>, headers: HeaderMap) -> impl IntoR
 #[derive(Deserialize)]
 struct EnvPayload {
     name: String,
-    value: String,
+    value: Option<String>,
     #[serde(default)]
     remark: String,
     #[serde(default = "default_true")]
@@ -688,7 +688,7 @@ async fn create_env(
     }
     match st
         .db
-        .upsert_env(None, body.name.trim(), &body.value, &body.remark, body.enabled)
+        .upsert_env(None, body.name.trim(), body.value.as_deref().filter(|v| !v.trim().is_empty()), &body.remark, body.enabled)
     {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(err) => (
@@ -711,7 +711,7 @@ async fn update_env(
     match st.db.upsert_env(
         Some(id),
         body.name.trim(),
-        &body.value,
+        body.value.as_deref().filter(|v| !v.trim().is_empty()),
         &body.remark,
         body.enabled,
     ) {

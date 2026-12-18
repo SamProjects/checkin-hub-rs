@@ -51,7 +51,6 @@ export default function App() {
   const [taskSearch, setTaskSearch] = useState("");
   const [subs, setSubs] = useState<any[]>([]);
   const [envs, setEnvs] = useState<any[]>([]);
-  const [revealedEnvs, setRevealedEnvs] = useState<Record<number, boolean>>({});
   const [scripts, setScripts] = useState<any[]>([]);
   const [activeScript, setActiveScript] = useState<{ name: string; content: string }>({ name: "", content: "" });
   const [logs, setLogs] = useState<any[]>([]);
@@ -315,7 +314,7 @@ export default function App() {
     try {
       await api(envModal.id ? `/api/envs/${envModal.id}` : "/api/envs", {
         method: envModal.id ? "PUT" : "POST",
-        body: JSON.stringify({ name: envModal.name.trim(), value: envModal.value, remark: envModal.remark.trim(), enabled: true }),
+        body: JSON.stringify({ name: envModal.name.trim(), value: envModal.value, remark: envModal.remark.trim(), enabled: envModal.enabled ?? true }),
       });
       setEnvModal(null);
       toast("环境变量已保存");
@@ -547,7 +546,7 @@ export default function App() {
         {tab === "envs" && (
           <>
             <div className="page-header">
-              <div><h1>环境变量</h1><div className="page-sub">注入到 QuickJS (ctx.env / process.env) 与外部进程，敏感值默认脱敏</div></div>
+              <div><h1>环境变量</h1><div className="page-sub">仅提供给声明对应字段的 QuickJS 插件。已保存的值无法回显。</div></div>
               <div className="toolbar">
                 <button className="btn" onClick={() => setEnvGuideModal(true)}>获取 Cookie / Token 指南</button>
                 <button className="btn primary" onClick={() => setEnvModal({ id: null, name: "", value: "", remark: "" })}><Plus size={15} /> 新建变量</button>
@@ -560,12 +559,11 @@ export default function App() {
                   {envs.length ? envs.map(e => (
                     <tr key={e.id}>
                       <td className="mono"><strong>{e.name}</strong></td>
-                      <td className="mono" style={{ maxWidth: 340, overflow: "hidden", textOverflow: "ellipsis" }}>{revealedEnvs[e.id] ? e.value : "••••••••••••"}</td>
+                      <td className="mono" style={{ maxWidth: 340, overflow: "hidden", textOverflow: "ellipsis" }}>已隐藏</td>
                       <td>{e.remark || "-"}</td>
                       <td><span className={`badge ${e.enabled ? "ok" : "neutral"}`}>{e.enabled ? "已启用" : "已禁用"}</span></td>
                       <td style={{ display: "flex", gap: 6 }}>
-                        <button className="btn sm icon-only" onClick={() => setRevealedEnvs(r => ({ ...r, [e.id]: !r[e.id] }))} title="显示/隐藏">{revealedEnvs[e.id] ? <EyeOff size={13} /> : <Eye size={13} />}</button>
-                        <button className="btn sm icon-only" onClick={() => setEnvModal({ id: e.id, name: e.name, value: e.value, remark: e.remark })}><Pencil size={13} /></button>
+                        <button className="btn sm icon-only" onClick={() => setEnvModal({ id: e.id, name: e.name, value: "", remark: e.remark, enabled: e.enabled })}><Pencil size={13} /></button>
                         <button className="btn sm danger icon-only" onClick={async () => { if (confirm("确认删除？")) { await api(`/api/envs/${e.id}`, { method: "DELETE" }); loadEnvs(); } }}><Trash2 size={13} /></button>
                       </td>
                     </tr>
@@ -907,7 +905,7 @@ export default function App() {
               )}
 
               <div className="field"><label>变量名 (如 SMZDM_COOKIE)</label><input type="text" className="mono" value={envModal.name} onChange={e => setEnvModal({ ...envModal, name: e.target.value })} required /></div>
-              <div className="field"><label>变量值</label><textarea rows={4} className="mono" value={envModal.value} onChange={e => setEnvModal({ ...envModal, value: e.target.value })} required /></div>
+              <div className="field"><label>{envModal.id ? "替换变量值（留空保留原值，改名需重填）" : "变量值"}</label><textarea autoComplete="off" spellCheck={false} rows={4} className="mono" value={envModal.value} onChange={e => setEnvModal({ ...envModal, value: e.target.value })} required={!envModal.id} /></div>
               <div className="field"><label>备注</label><input type="text" value={envModal.remark} onChange={e => setEnvModal({ ...envModal, remark: e.target.value })} placeholder="主号" /></div>
               <div className="modal-foot">
                 <button type="button" className="btn" onClick={() => setEnvModal(null)}>取消</button>

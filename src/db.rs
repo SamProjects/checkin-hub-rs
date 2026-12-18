@@ -36,6 +36,7 @@ pub struct DbTask {
 pub struct DbEnvVar {
     pub id: i64,
     pub name: String,
+    #[serde(skip_serializing)]
     pub value: String,
     pub remark: String,
     pub enabled: bool,
@@ -464,19 +465,22 @@ impl Database {
         &self,
         id: Option<i64>,
         name: &str,
-        value: &str,
+        value: Option<&str>,
         remark: &str,
         enabled: bool,
     ) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
         if let Some(id) = id {
-            conn.execute(
-                "UPDATE env_vars SET name=?1, value=?2, remark=?3, enabled=?4, updated_at=?5 WHERE id=?6",
+            let changed = conn.execute(
+                "UPDATE env_vars SET name=?1, value=COALESCE(?2,value), remark=?3, enabled=?4, updated_at=?5
+                 WHERE id=?6 AND (name=?1 OR ?2 IS NOT NULL)",
                 params![name, value, remark, enabled as i64, now, id],
             )?;
+            anyhow::ensure!(changed == 1, "变量不存在或重命名时未重新提供凭证");
             Ok(id)
         } else {
+            let value = value.context("请输入变量值")?;
             conn.execute(
                 "INSERT INTO env_vars (name, value, remark, enabled, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![name, value, remark, enabled as i64, now],
