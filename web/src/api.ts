@@ -1,11 +1,14 @@
 export const TOKEN_KEY = "checkin_hub_token";
 
+// Remove persistent credentials left by earlier clients.
+localStorage.removeItem(TOKEN_KEY);
+
 export async function api<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...(opts.headers as Record<string, string> | undefined),
   };
-  const token = localStorage.getItem(TOKEN_KEY);
+  const token = sessionStorage.getItem(TOKEN_KEY);
   if (token) headers["Authorization"] = `Bearer ${token}`;
   const res = await fetch(path, { ...opts, headers });
   const data = await res.json().catch(() => ({}));

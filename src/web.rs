@@ -143,6 +143,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/login", post(auth_login))
+        .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/password", post(auth_change_password))
         .route("/api/auth/logs", get(auth_login_logs))
         // Protected API endpoints
@@ -395,6 +396,17 @@ async fn auth_change_password(
     }
     let token = issue_token(&st.db, user);
     Json(json!({ "ok": true, "token": token, "username": user })).into_response()
+}
+
+async fn auth_logout(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    let _auth = AUTH_LOCK.lock().await;
+    if let Err(err) = verify_auth(&st.db, &headers) {
+        return err.into_response();
+    }
+    if st.db.set_setting("auth_secret", &random_hex(32)).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    Json(json!({"ok": true})).into_response()
 }
 
 async fn auth_login_logs(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {

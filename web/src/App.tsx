@@ -157,7 +157,7 @@ export default function App() {
     try {
       const endpoint = auth?.initialized ? "/api/auth/login" : "/api/auth/setup";
       const res = await api(endpoint, { method: "POST", body: JSON.stringify({ username: authUser, password: authPass, setup_code: auth?.initialized ? undefined : setupCode }) });
-      localStorage.setItem(TOKEN_KEY, res.token);
+      sessionStorage.setItem(TOKEN_KEY, res.token);
       setSetupCode("");
       setAuthPass("");
       toast(auth?.initialized ? "登录成功" : "管理员初始化完成");
@@ -165,9 +165,15 @@ export default function App() {
     } catch (err: any) { toast(err.message); }
   };
 
-  const logout = () => {
-    localStorage.removeItem(TOKEN_KEY);
-    setAuth(a => a ? { ...a, authenticated: false } : null);
+  const logout = async () => {
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+    } catch {
+      window.alert("服务器未确认注销。已清除本机会话，请检查网络并重新登录。");
+    } finally {
+      sessionStorage.removeItem(TOKEN_KEY);
+      window.location.reload();
+    }
   };
 
   if (!auth) return null;
@@ -368,7 +374,7 @@ export default function App() {
             <div className="avatar">{auth.username.slice(0, 1).toUpperCase()}</div>
             <span>{auth.username}</span>
           </div>
-          <button className="btn sm icon-only" onClick={logout} title="退出登录"><LogOut size={15} /></button>
+          <button className="btn sm icon-only" onClick={logout} title="注销全部会话"><LogOut size={15} /></button>
         </div>
       </aside>
 
@@ -751,7 +757,7 @@ export default function App() {
                   e.preventDefault();
                   try {
                     const r = await api("/api/auth/password", { method: "POST", body: JSON.stringify(pwdForm) });
-                    localStorage.setItem(TOKEN_KEY, r.token);
+                    sessionStorage.setItem(TOKEN_KEY, r.token);
                     setAuth(a => a ? { ...a, username: r.username } : null);
                     setPwdForm(f => ({ ...f, password: "" }));
                     toast("已更新");
