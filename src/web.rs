@@ -1301,7 +1301,7 @@ async fn list_logs(
         .get("limit")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(100)
-        .min(500);
+        .clamp(1, 500);
     Json(st.db.list_logs(task_name, limit).unwrap_or_default()).into_response()
 }
 
