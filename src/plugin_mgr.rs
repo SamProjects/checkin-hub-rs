@@ -8,6 +8,9 @@ pub struct PluginMeta {
     pub title: String,
     pub cron: Option<String>,
     pub fields: Vec<String>,
+    pub url: Option<String>,
+    pub guide: Option<String>,
+    pub snippet: Option<String>,
     pub path: PathBuf,
 }
 
@@ -46,15 +49,18 @@ fn collect_plugins(root: &Path, dir: &Path, out: &mut Vec<PluginMeta>) -> Result
     Ok(())
 }
 
-/// Parse `@name`, `@title`, `@cron`, `@fields` from header comments of a JS plugin.
+/// Parse `@name`, `@title`, `@cron`, `@fields`, `@url`, `@guide`, `@snippet` from header comments of a JS plugin.
 pub fn parse_meta(path: &Path, fallback_name: String) -> PluginMeta {
     let content = std::fs::read_to_string(path).unwrap_or_default();
     let mut name = fallback_name.clone();
     let mut title = fallback_name;
     let mut cron = None;
     let mut fields = Vec::new();
+    let mut url = None;
+    let mut guide = None;
+    let mut snippet = None;
 
-    for line in content.lines().take(30) {
+    for line in content.lines().take(35) {
         let trimmed = line.trim().trim_start_matches("//").trim_start_matches('*').trim();
         if let Some(rest) = trimmed.strip_prefix("@name") {
             let v = rest.trim();
@@ -77,6 +83,21 @@ pub fn parse_meta(path: &Path, fallback_name: String) -> PluginMeta {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
+        } else if let Some(rest) = trimmed.strip_prefix("@url") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                url = Some(v.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("@guide") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                guide = Some(v.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("@snippet") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                snippet = Some(v.to_string());
+            }
         }
     }
 
@@ -85,6 +106,9 @@ pub fn parse_meta(path: &Path, fallback_name: String) -> PluginMeta {
         title,
         cron,
         fields,
+        url,
+        guide,
+        snippet,
         path: path.to_path_buf(),
     }
 }

@@ -1107,6 +1107,9 @@ struct ScriptInfo {
     title: String,
     cron: Option<String>,
     fields: Vec<String>,
+    url: Option<String>,
+    guide: Option<String>,
+    snippet: Option<String>,
 }
 
 async fn list_scripts(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
@@ -1121,6 +1124,9 @@ async fn list_scripts(State(st): State<WebState>, headers: HeaderMap) -> impl In
             title: p.title,
             cron: p.cron,
             fields: p.fields,
+            url: p.url,
+            guide: p.guide,
+            snippet: p.snippet,
         })
         .collect();
     Json(list).into_response()

@@ -1,6 +1,6 @@
 [package]
 name = "checkin-hub-rs"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2021"
 description = "Lightweight unified check-in system in Rust with QuickJS, exec plugins, SQLite, and modern Web UI"
 license = "MIT"

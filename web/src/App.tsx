@@ -137,7 +137,7 @@ export default function App() {
     if (next === "dashboard") loadDashboard();
     if (next === "tasks") loadTasks();
     if (next === "subs") loadSubs();
-    if (next === "envs") loadEnvs();
+    if (next === "envs") { loadEnvs(); loadScripts(); }
     if (next === "scripts") loadScripts();
     if (next === "logs") loadLogs();
     if (next === "settings") { loadNotify(); loadLoginLogs(); api("/api/system/github-proxy").then(r => setGhProxy(r.proxy || "")).catch(() => {}); }
@@ -791,17 +791,79 @@ export default function App() {
       </Modal>
 
       <Modal open={!!envModal} title={envModal?.id ? "编辑环境变量" : "新建环境变量"} onClose={() => setEnvModal(null)}>
-        {envModal && (
-          <form onSubmit={saveEnv}>
-            <div className="field"><label>变量名 (如 SMZDM_COOKIE)</label><input type="text" className="mono" value={envModal.name} onChange={e => setEnvModal({ ...envModal, name: e.target.value })} required /></div>
-            <div className="field"><label>变量值</label><textarea rows={4} className="mono" value={envModal.value} onChange={e => setEnvModal({ ...envModal, value: e.target.value })} required /></div>
-            <div className="field"><label>备注</label><input type="text" value={envModal.remark} onChange={e => setEnvModal({ ...envModal, remark: e.target.value })} placeholder="主号" /></div>
-            <div className="modal-foot">
-              <button type="button" className="btn" onClick={() => setEnvModal(null)}>取消</button>
-              <button type="submit" className="btn primary">保存</button>
-            </div>
-          </form>
-        )}
+        {envModal && (() => {
+          const selectedPlugin = scripts.find(s => s.name === envModal.selectedPlugin);
+          return (
+            <form onSubmit={saveEnv}>
+              {!envModal.id && scripts.length > 0 && (
+                <div className="field">
+                  <label>快速关联插件（选填，自动填充变量名与获取指引）</label>
+                  <select
+                    value={envModal.selectedPlugin || ""}
+                    onChange={e => {
+                      const p = scripts.find(s => s.name === e.target.value);
+                      setEnvModal({
+                        ...envModal,
+                        selectedPlugin: e.target.value,
+                        name: p?.fields?.[0] || envModal.name,
+                      });
+                    }}
+                  >
+                    <option value="">— 手动输入变量名 —</option>
+                    {scripts.map(s => (
+                      <option key={s.name} value={s.name}>
+                        {s.title} ({s.fields?.length ? s.fields.join(", ") : s.name})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {selectedPlugin && (
+                <div style={{ background: "var(--surface-subtle)", padding: 12, borderRadius: 8, marginBottom: 14, fontSize: 13 }}>
+                  {selectedPlugin.fields?.length > 1 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8, alignItems: "center" }}>
+                      <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>快捷填入变量：</span>
+                      {selectedPlugin.fields.map((f: string) => (
+                        <button key={f} type="button" className={`btn sm mono ${envModal.name === f ? "primary" : ""}`} onClick={() => setEnvModal({ ...envModal, name: f })}>
+                          {f}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {selectedPlugin.guide && (
+                    <div style={{ color: "var(--text-secondary)", marginBottom: selectedPlugin.url || selectedPlugin.snippet ? 8 : 0 }}>
+                      {selectedPlugin.guide}
+                    </div>
+                  )}
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                    {selectedPlugin.url && (
+                      <a href={selectedPlugin.url} target="_blank" rel="noreferrer" className="btn sm primary" style={{ textDecoration: "none" }}>
+                        前往网站获取 ↗
+                      </a>
+                    )}
+                    {selectedPlugin.snippet && (
+                      <button type="button" className="btn sm" onClick={() => { navigator.clipboard?.writeText(selectedPlugin.snippet); toast("已复制 F12 Console 代码"); }}>
+                        复制 F12 获取代码
+                      </button>
+                    )}
+                  </div>
+                  {selectedPlugin.snippet && (
+                    <pre className="log-pre" style={{ marginTop: 8, fontSize: 11.5 }}>{selectedPlugin.snippet}</pre>
+                  )}
+                </div>
+              )}
+
+              <div className="field"><label>变量名 (如 SMZDM_COOKIE)</label><input type="text" className="mono" value={envModal.name} onChange={e => setEnvModal({ ...envModal, name: e.target.value })} required /></div>
+              <div className="field"><label>变量值</label><textarea rows={4} className="mono" value={envModal.value} onChange={e => setEnvModal({ ...envModal, value: e.target.value })} required /></div>
+              <div className="field"><label>备注</label><input type="text" value={envModal.remark} onChange={e => setEnvModal({ ...envModal, remark: e.target.value })} placeholder="主号" /></div>
+              <div className="modal-foot">
+                <button type="button" className="btn" onClick={() => setEnvModal(null)}>取消</button>
+                <button type="submit" className="btn primary">保存</button>
+              </div>
+            </form>
+          );
+        })()}
       </Modal>
 
       <Modal open={subModal} title={subForm.id ? "编辑订阅 / 选择插件" : "添加插件订阅"} onClose={() => { setSubModal(false); setDiscoveredPlugins([]); setSubForm({ name: "", url: "", batch_size: 2, stagger_mins: 15, selected_plugins: [] }); }}>
