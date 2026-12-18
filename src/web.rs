@@ -327,21 +327,19 @@ async fn list_tasks(State(st): State<WebState>, headers: HeaderMap) -> impl Into
 #[derive(Deserialize)]
 struct TaskPayload {
     name: String,
-    #[serde(default = "default_true")]
-    enabled: bool,
+    enabled: Option<bool>,
     #[serde(default = "default_js")]
     task_type: String,
     plugin: Option<String>,
     command: Option<String>,
     #[serde(default)]
-    args: Vec<String>,
+    args: Option<Vec<String>>,
     cron: String,
     #[serde(default)]
     jitter_secs: i64,
     #[serde(default = "default_unit")]
     jitter_unit: String,
-    #[serde(default = "default_timeout")]
-    timeout_secs: i64,
+    timeout_secs: Option<i64>,
     #[serde(default)]
     labels: String,
     #[serde(default)]
@@ -379,15 +377,15 @@ async fn create_task(
     match st.db.upsert_task(
         None,
         &body.name,
-        body.enabled,
+        body.enabled.unwrap_or(true),
         &body.task_type,
         body.plugin.as_deref(),
         body.command.as_deref(),
-        &body.args,
+        body.args.as_deref().unwrap_or_default(),
         &body.cron,
         body.jitter_secs,
         &body.jitter_unit,
-        body.timeout_secs,
+        body.timeout_secs.unwrap_or_else(default_timeout),
         &body.labels,
         body.subscription_name.as_deref(),
     ) {
@@ -416,18 +414,23 @@ async fn update_task(
         )
             .into_response();
     }
+    let previous = match st.db.get_task(id) {
+        Ok(Some(task)) => task,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
     match st.db.upsert_task(
         Some(id),
         &body.name,
-        body.enabled,
+        body.enabled.unwrap_or(previous.enabled),
         &body.task_type,
         body.plugin.as_deref(),
         body.command.as_deref(),
-        &body.args,
+        body.args.as_deref().unwrap_or(&previous.args),
         &body.cron,
         body.jitter_secs,
         &body.jitter_unit,
-        body.timeout_secs,
+        body.timeout_secs.unwrap_or(previous.timeout_secs),
         &body.labels,
         body.subscription_name.as_deref(),
     ) {
