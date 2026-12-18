@@ -82,7 +82,7 @@ export async function run(ctx) {
   });
   const data = res.json();
   return {
-    ok: data.code === 0,
+    ok: res.ok && data.code === 0,
     summary: data.msg || "签到完成",
     details: "可选的补充详情",
   };
@@ -93,7 +93,7 @@ export async function run(ctx) {
 - `ctx.account`：`config.toml` 里当前账号的配置字段
 - `ctx.http`：`get(url, opts?)`、`post(url, body, opts?)`、`request(opts)`，底层走 `reqwest + rustls`
 - `ctx.crypto`：`md5`、`sha256`、`hmacSha256`、`base64Encode`、`base64Decode`、`urlEncode`、`urlDecode`
-- `ctx.store`：`get(k)`、`set(k, v)`、`delete(k)`，落盘在 `data/store.json`，方便存刷新后的 token/cookie
+- `ctx.store`：`get(k)`、`set(k, v)`、`delete(k)`，落盘在 `data/checkin.db`，方便存刷新后的 token/cookie
 - `ctx.log`：`info` / `warn` / `error`
 - `ctx.sleep(ms)`：异步延时
 
@@ -124,3 +124,13 @@ cargo build --release
 ## License
 
 MIT
+
+## 0.2.0 升级说明
+
+- 停止旧服务后备份整个数据目录和配置文件。首次启动会把旧版 `store.json` 的键值导入 SQLite 一次，旧文件保留作备份。升级后缓存写入 `checkin.db`。回滚时恢复升级前的数据目录。
+- 旧管理员首次登录后密码摘要会升级。修改密码会注销其他会话。请仅在可信网络初始化面板，并通过 HTTPS 反向代理访问。内置 HTTP 服务使用 HTTP/1.1。
+- 插件应在前 35 行用 `// @fields A, B` 声明需要的全局环境变量。旧插件缺少声明时需要更新。配置文件的任务名称、类型、插件与命令须与数据库匹配才能关联私有账号、工作目录及任务环境。仅安装可信插件。
+- 手动与定时任务共享 2 个执行槽位，最多保留 128 个不同任务的执行或等待状态。已有执行时跳过同任务的再次触发。每个服务最多同时处理 20 个 HTTP 连接，额外请求在系统连接队列等待。错过的时间点不逐个重放。
+- QuickJS 每个运行时的堆上限为 4 MiB、栈上限为 256 KiB，HTTP 解压响应最多 1 MiB。外部命令标准输出和标准错误各限 64 KiB。请根据设备能力控制数据量和外部命令的资源使用。
+- 在 `[global]` 设置 `max_log_entries = 2000` 可按小时分别保留最近 2000 条执行与登录日志。设为 0 或省略时不自动删除。
+- Linux 本地压测可执行 `python3 tests/load.py target/release/checkin-hub-rs 128`。脚本在临时目录中创建账号和示例任务，验证运行成功数，并检查服务进程的 VmHWM 是否低于 10240 KiB。结果取决于构建目标与负载，不包括子进程、内核连接队列或外部站点。
