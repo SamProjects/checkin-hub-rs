@@ -24,9 +24,9 @@ export function fmtMs(ms: number | null | undefined): string {
 
 export function fmtJitter(secs: number, unit?: string): string {
   if (!secs || secs <= 0) return "无";
-  if (unit === "h" && secs % 3600 === 0) return `±${secs / 3600}h`;
-  if (unit === "m" && secs % 60 === 0) return `±${secs / 60}m`;
-  return `±${secs}s`;
+  if (unit === "h" && secs % 3600 === 0) return `0–${secs / 3600}h`;
+  if (unit === "m" && secs % 60 === 0) return `0–${secs / 60}m`;
+  return `0–${secs}s`;
 }
 
 export function applyTheme(mode: string) {
