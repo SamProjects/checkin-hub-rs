@@ -18,13 +18,10 @@ import {
   CheckCircle2,
   XCircle,
   Zap,
-  Timer,
-  PauseCircle,
   Bell,
   Shield,
   Save,
   Send,
-  Layers,
 } from "lucide-react";
 import { api, applyTheme, fmtJitter, fmtMs, TOKEN_KEY } from "./api";
 import { Modal } from "./Modal";
@@ -98,8 +95,20 @@ export default function App() {
 
   useEffect(() => { boot(); }, []);
 
-  const loadDashboard = async () => setDashboard(await api("/api/dashboard"));
+  const loadDashboard = async () => {
+    try {
+      const [stats, scheduled] = await Promise.all([api("/api/dashboard"), api("/api/tasks")]);
+      setDashboard(stats);
+      setTasks(scheduled);
+    } catch (err: any) { toast(err.message); }
+  };
   const loadTasks = async () => setTasks(await api("/api/tasks"));
+  useEffect(() => {
+    if (!auth?.authenticated || tab !== "tasks" || !tasks.some(t => t.active)) return;
+    const timer = window.setTimeout(() => loadTasks().catch(e => toast(e.message)), 3000);
+    return () => clearTimeout(timer);
+  }, [tasks, tab, auth?.authenticated]);
+
   const loadSubs = async () => setSubs(await api("/api/subscriptions"));
   const loadEnvs = async () => setEnvs(await api("/api/envs"));
   const loadScripts = async () => setScripts(await api("/api/scripts"));
@@ -213,6 +222,10 @@ export default function App() {
     hour12: false
   }) : "—";
 
+  const upcoming = tasks.filter(t => t.next_run_at)
+    .sort((a,b) => Date.parse(a.next_run_at) - Date.parse(b.next_run_at)).slice(0, 4);
+  const failures = tasks.filter(t => t.last_status === "fail")
+    .sort((a,b) => Date.parse(b.last_run_at) - Date.parse(a.last_run_at)).slice(0, 4);
   const openTaskForm = (t?: any) => {
     const unit = t?.jitter_unit || "s";
     const mult = unit === "h" ? 3600 : unit === "m" ? 60 : 1;
@@ -260,6 +273,7 @@ export default function App() {
   };
 
   const runTask = async (task: any) => {
+    setTasks(rows => rows.map(row => row.id === task.id ? {...row, active: true} : row));
     setLogModal({ title: `正在执行 ${task.name}...`, body: "⏳ 任务运行中，请稍候..." });
     try {
       const res = await api(`/api/tasks/${task.id}/run`, { method: "POST" });
@@ -359,21 +373,34 @@ export default function App() {
             <div className="page-header">
               <div>
                 <h1>仪表盘</h1>
-                <div className="page-sub">签到任务运行概览与近 7 日执行趋势</div>
+                <div className="page-sub">{dashboard.enabled_tasks} / {dashboard.total_tasks} 个任务已启用 · 今日平均耗时 {fmtMs(dashboard.avg_duration_ms)}</div>
               </div>
               <button className="btn sm" onClick={loadDashboard}><RefreshCw size={14} /> 刷新</button>
             </div>
             <div className="kpi-grid">
-              <KpiCard label="总任务" value={dashboard.total_tasks} icon={<Layers size={17} />} />
-              <KpiCard label="已启用" value={dashboard.enabled_tasks} icon={<CheckCircle2 size={17} />} tone="accent" />
               <KpiCard label="今日执行" value={dashboard.today_runs} icon={<Zap size={17} />} tone="accent" />
               <KpiCard label="成功率" value={dashboard.today_runs ? `${dashboard.success_rate.toFixed(1)}%` : "—"} icon={<CheckCircle2 size={17} />} tone="success" />
               <KpiCard label="今日成功" value={dashboard.today_success} icon={<CheckCircle2 size={17} />} tone="success" />
               <KpiCard label="今日失败" value={dashboard.today_failed} icon={<XCircle size={17} />} tone={dashboard.today_failed > 0 ? "danger" : undefined} />
-              <KpiCard label="平均耗时" value={fmtMs(dashboard.avg_duration_ms)} icon={<Timer size={17} />} />
-              <KpiCard label="已禁用" value={dashboard.disabled_tasks} icon={<PauseCircle size={17} />} />
             </div>
 
+            <div className="grid-2 overview-lists">
+              <section className="card">
+                <div className="card-header"><h3 className="card-title">最近失败的任务</h3>
+                  <button className="btn sm" onClick={() => {setTaskSearch(""); setTaskFilter("失败"); switchTab("tasks");}}>查看全部</button></div>
+                {failures.length === 0 && <p className="page-sub">暂无失败任务</p>}
+                {failures.map(t => <button className="overview-row" key={t.id} onClick={() => viewTaskLatestLog(t.name)}>
+                  <XCircle size={16} color="var(--danger)" /><strong>{t.name}</strong><time>{localTime(t.last_run_at)}</time>
+                </button>)}
+              </section>
+              <section className="card">
+                <div className="card-header"><h3 className="card-title">即将执行</h3><span className="page-sub">浏览器时区 · 不含延迟</span></div>
+                {!upcoming.length && <p className="page-sub">暂无已启用的计划</p>}
+                {upcoming.map(t => <button className="overview-row" key={t.id} onClick={() => {setTaskSearch(t.name); setTaskFilter("全部"); switchTab("tasks");}}>
+                  <Clock size={16} color="var(--accent)" /><strong>{t.name}</strong><time>{localTime(t.next_run_at)}</time>
+                </button>)}
+              </section>
+            </div>
             <div className="card" style={{ marginBottom: 18 }}>
               <div className="card-header"><h3 className="card-title">近 7 日执行趋势</h3></div>
               <TrendChart points={dashboard.trend_7d} />

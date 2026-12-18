@@ -549,3 +549,27 @@ pre.log-pre {
   .task-actions { padding-top: 12px; border-top: 1px solid var(--border); }
   .task-actions .btn { min-height: 38px; }
 }
+
+.overview-lists { margin-bottom: 18px; }
+.overview-lists .card { min-width: 0; }
+.overview-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 4px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.overview-row:hover { background: var(--surface-hover); }
+.overview-row strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.overview-row time { color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
