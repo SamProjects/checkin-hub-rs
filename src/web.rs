@@ -132,10 +132,30 @@ pub fn build_router(state: WebState) -> Router {
 pub async fn serve(state: WebState, host: &str, port: u16) -> anyhow::Result<()> {
     let app = build_router(state);
     let addr = format!("{host}:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let mut listener = tokio::net::TcpListener::bind(&addr).await?;
     info!(address = %addr, "Web UI server listening");
-    axum::serve(listener, app).await?;
-    Ok(())
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use hyper_util::service::TowerToHyperService;
+
+    // Leave bursts in the kernel backlog instead of allocating a parser,
+    // request buffers and a router future for every pending connection.
+    let slots = Arc::new(tokio::sync::Semaphore::new(20));
+    loop {
+        let permit = slots.clone().acquire_owned().await?;
+        let (socket, _) = axum::serve::Listener::accept(&mut listener).await;
+        let service = TowerToHyperService::new(app.clone());
+        tokio::spawn(async move {
+            let _permit = permit;
+            let result = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(std::time::Duration::from_secs(10))
+                .serve_connection(TokioIo::new(socket), service)
+                .await;
+            if let Err(err) = result {
+                tracing::debug!(%err, "HTTP connection closed");
+            }
+        });
+    }
 }
 
 async fn static_handler(uri: Uri) -> Response {
