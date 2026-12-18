@@ -66,6 +66,7 @@ export default function App() {
   // Modals
   const [taskModal, setTaskModal] = useState<any | null>(null);
   const [envModal, setEnvModal] = useState<any | null>(null);
+  const [envGuideModal, setEnvGuideModal] = useState(false);
   const [subModal, setSubModal] = useState(false);
   const [logModal, setLogModal] = useState<{ title: string; body: string } | null>(null);
 
@@ -490,7 +491,10 @@ export default function App() {
           <>
             <div className="page-header">
               <div><h1>环境变量</h1><div className="page-sub">注入到 QuickJS (ctx.env / process.env) 与外部进程，敏感值默认脱敏</div></div>
-              <button className="btn primary" onClick={() => setEnvModal({ id: null, name: "", value: "", remark: "" })}><Plus size={15} /> 新建变量</button>
+              <div className="toolbar">
+                <button className="btn" onClick={() => setEnvGuideModal(true)}>获取 Cookie / Token 指南</button>
+                <button className="btn primary" onClick={() => setEnvModal({ id: null, name: "", value: "", remark: "" })}><Plus size={15} /> 新建变量</button>
+              </div>
             </div>
             <div className="card table-wrap">
               <table>
@@ -876,6 +880,39 @@ export default function App() {
 
       <Modal open={!!logModal} title={logModal?.title || "执行日志"} onClose={() => setLogModal(null)}>
         <pre className="log-pre">{logModal?.body}</pre>
+      </Modal>
+
+      <Modal open={envGuideModal} title="获取 Cookie / Token 指南" onClose={() => setEnvGuideModal(false)}>
+        <div style={{ fontSize: 13, lineHeight: 1.65 }}>
+          <p style={{ marginTop: 0, color: "var(--text-secondary)" }}>
+            以下脚本可直接在目标网站的浏览器 <strong>F12 → Console（控制台）</strong> 粘贴回车，一键复制到剪贴板：
+          </p>
+
+          <div className="field">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+              <label style={{ margin: 0 }}>1. 阿里云盘 (ALIYUNPAN_REFRESH_TOKEN)</label>
+              <button type="button" className="btn sm" onClick={() => { navigator.clipboard?.writeText("copy(JSON.parse(localStorage.getItem('token')).refresh_token); console.log('已复制 ALIYUNPAN_REFRESH_TOKEN');"); toast("已复制代码"); }}>复制代码</button>
+            </div>
+            <pre className="log-pre">{"copy(JSON.parse(localStorage.getItem('token')).refresh_token);\nconsole.log('已复制 ALIYUNPAN_REFRESH_TOKEN');"}</pre>
+          </div>
+
+          <div className="field">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+              <label style={{ margin: 0 }}>2. 通用非 HttpOnly Cookie</label>
+              <button type="button" className="btn sm" onClick={() => { navigator.clipboard?.writeText("copy(document.cookie); console.log('已复制 document.cookie');"); toast("已复制代码"); }}>复制代码</button>
+            </div>
+            <pre className="log-pre">{"copy(document.cookie);\nconsole.log('已复制 document.cookie');"}</pre>
+          </div>
+
+          <div style={{ background: "var(--surface-subtle)", padding: 12, borderRadius: 8 }}>
+            <strong>带 HttpOnly 标记的网站（B站 / 贴吧 / V2EX / NodeSeek / 恩山）：</strong>
+            <div style={{ marginTop: 6, color: "var(--text-secondary)" }}>
+              浏览器禁止 Console 读取 HttpOnly Cookie，请使用以下任意一种方式：
+              <br />• <strong>F12 → Network（网络）</strong>：刷新页面，点开第一个请求，复制 Request Headers 里的完整 <code>Cookie</code>。
+              <br />• <strong>浏览器扩展 Cookie-Editor</strong>：点击扩展图标 → <code>Export → Header String</code> 一键复制完整 Cookie。
+            </div>
+          </div>
+        </div>
       </Modal>
 
       {toastMsg && <div className="toast">{toastMsg}</div>}
