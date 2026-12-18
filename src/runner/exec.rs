@@ -42,13 +42,18 @@ pub async fn run_exec_task(
     cmd.env("CHECKIN_ACCOUNT_LABEL", label);
     cmd.env("CHECKIN_ACCOUNT_JSON", serde_json::to_string(account)?);
 
-    let output = cmd
-        .output()
-        .await
-        .with_context(|| format!("failed to spawn command: {command}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().with_context(|| format!("failed to spawn command: {command}"))?;
+    let (out, err) = tokio::try_join!(
+        read_limited(child.stdout.take().context("missing stdout")?),
+        read_limited(child.stderr.take().context("missing stderr")?)
+    )?;
+    let status = child.wait().await?;
+    let stdout = String::from_utf8_lossy(&out);
+    let stderr = String::from_utf8_lossy(&err);
+    let stdout = stdout.trim();
+    let stderr = stderr.trim();
 
     if let Some(last_line) = stdout.lines().rev().find(|l| !l.trim().is_empty()) {
         if let Ok(parsed) = serde_json::from_str::<ExecOutputJson>(last_line.trim()) {
@@ -61,13 +66,13 @@ pub async fn run_exec_task(
         }
     }
 
-    let ok = output.status.success();
+    let ok = status.success();
     let combined = if !stdout.is_empty() {
-        tail_lines(&stdout, 5)
+        tail_lines(stdout, 5)
     } else if !stderr.is_empty() {
-        tail_lines(&stderr, 5)
+        tail_lines(stderr, 5)
     } else {
-        format!("exit code: {:?}", output.status.code())
+        format!("exit code: {:?}", status.code())
     };
 
     Ok(CheckinResult {
@@ -76,10 +81,19 @@ pub async fn run_exec_task(
         summary: if ok {
             "执行成功".to_string()
         } else {
-            format!("执行失败 (exit={:?})", output.status.code())
+            format!("执行失败 (exit={:?})", status.code())
         },
         details: Some(combined),
     })
+}
+
+async fn read_limited(reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: u64 = 64 * 1024;
+    let mut out = Vec::new();
+    reader.take(LIMIT + 1).read_to_end(&mut out).await?;
+    anyhow::ensure!(out.len() <= LIMIT as usize, "外部程序单路输出超过 64 KiB");
+    Ok(out)
 }
 
 fn tail_lines(text: &str, n: usize) -> String {
