@@ -419,6 +419,17 @@ fn default_timeout() -> i64 {
     60
 }
 
+fn validate_task(config: &AppConfig, task: &TaskPayload, args: &[String]) -> Result<(), Response> {
+    match task.task_type.as_str() {
+        "js" if task.command.is_none() => Ok(()),
+        "exec" if task.plugin.is_none()
+            && config.permits_exec(&task.name, task.command.as_deref(), args) => Ok(()),
+        _ => Err((StatusCode::FORBIDDEN, Json(json!({
+            "error": "请在本机 config.toml 启用同名外部任务，绝对命令路径及参数必须一致"
+        }))).into_response()),
+    }
+}
+
 async fn create_task(
     State(st): State<WebState>,
     headers: HeaderMap,
@@ -433,6 +444,9 @@ async fn create_task(
             Json(json!({ "error": e.to_string() })),
         )
             .into_response();
+    }
+    if let Err(response) = validate_task(&st.config, &body, body.args.as_deref().unwrap_or_default()) {
+        return response;
     }
     match st.db.upsert_task(
         None,
@@ -479,6 +493,9 @@ async fn update_task(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    if let Err(response) = validate_task(&st.config, &body, body.args.as_deref().unwrap_or(&previous.args)) {
+        return response;
+    }
     match st.db.upsert_task(
         Some(id),
         &body.name,

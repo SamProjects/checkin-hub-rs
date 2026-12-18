@@ -45,7 +45,7 @@ pub async fn execute_task(
                 TaskType::Js => {
                     js::run_js_task(task, global, store, &label, &account, env_map).await
                 }
-                TaskType::Exec => exec::run_exec_task(task, &label, &account, env_map).await,
+                TaskType::Exec => exec::run_exec_task(task, &label, &account).await,
             }
         };
 

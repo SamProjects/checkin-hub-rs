@@ -794,7 +794,12 @@ impl DbTask {
                 TaskType::Js
             },
             plugin: self.plugin.clone(),
-            command: self.command.clone(),
+            command: if self.task_type == "exec"
+                && cfg.permits_exec(&self.name, self.command.as_deref(), &self.args) {
+                self.command.clone()
+            } else {
+                None
+            },
             args: self.args.clone(),
             workdir: source.and_then(|t| t.workdir.clone()),
             cron: self.cron.clone(),

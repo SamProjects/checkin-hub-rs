@@ -270,6 +270,17 @@ pub struct TaskConfig {
 }
 
 impl AppConfig {
+    /// The deployment owner authorizes a complete command line, never just an executable.
+    pub fn permits_exec(&self, name: &str, command: Option<&str>, args: &[String]) -> bool {
+        let Some(command) = command.filter(|s| Path::new(s).is_absolute()) else {
+            return false;
+        };
+        self.tasks.iter().any(|task| {
+            task.enabled && matches!(task.task_type, TaskType::Exec) && task.name == name
+                && task.command.as_deref() == Some(command) && task.args == args
+        })
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file: {}", path.display()))?;

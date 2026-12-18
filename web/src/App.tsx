@@ -252,8 +252,8 @@ export default function App() {
       args: taskModal.argsText === "" ? [] : taskModal.argsText.split("\n"),
       timeout_secs: Number(taskModal.timeout),
       task_type: taskModal.task_type,
-      plugin: taskModal.plugin.trim() || null,
-      command: taskModal.command.trim() || null,
+      plugin: taskModal.task_type === "js" ? taskModal.plugin.trim() || null : null,
+      command: taskModal.task_type === "exec" ? taskModal.command.trim() || null : null,
       cron: taskModal.cron.trim(),
       labels: taskModal.labels.trim() || "未分类",
       subscription_name: taskModal.subscription_name.trim() || null,
@@ -806,7 +806,7 @@ export default function App() {
             {taskModal.task_type === "js"
               ? <div className="field"><label>插件名 (plugins/*.js)</label><input type="text" value={taskModal.plugin} onChange={e => setTaskModal({ ...taskModal, plugin: e.target.value })} placeholder="smzdm" /></div>
               : <div className="field"><label>命令路径</label><input type="text" value={taskModal.command} onChange={e => setTaskModal({ ...taskModal, command: e.target.value })} /></div>}
-            {taskModal.task_type === "exec" && <div className="field"><label>命令参数（每行一个）</label>
+            {taskModal.task_type === "exec" && <div className="field"><label>命令参数（每行一个，须与本机启用的同名 TOML 任务完全一致）</label>
               <textarea value={taskModal.argsText} onChange={e => setTaskModal({...taskModal, argsText: e.target.value})} /></div>}
             <div className="field"><label>超时（秒）</label><input required type="number" min="1" value={taskModal.timeout} onChange={e => setTaskModal({...taskModal, timeout: e.target.value})} /></div>
             <div className="field"><label>Cron 表达式（5、6 或 7 段）</label><input type="text" className="mono" value={taskModal.cron} onChange={e => setTaskModal({ ...taskModal, cron: e.target.value })} required /></div>

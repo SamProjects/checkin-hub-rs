@@ -20,20 +20,24 @@ pub async fn run_exec_task(
     task: &TaskConfig,
     label: &str,
     account: &HashMap<String, serde_json::Value>,
-    env_map: &HashMap<String, String>,
 ) -> Result<CheckinResult> {
     let command = task
         .command
         .as_deref()
-        .ok_or_else(|| anyhow!("exec task '{}' is missing 'command'", task.name))?;
+        .ok_or_else(|| anyhow!("外部任务 '{}' 未获得本机配置授权", task.name))?;
 
     let mut cmd = Command::new(command);
     cmd.kill_on_drop(true).args(&task.args);
     if let Some(dir) = &task.workdir {
         cmd.current_dir(dir);
     }
-    for (k, v) in env_map {
-        cmd.env(k, v);
+    // Only the deployment owner's TOML may supply a process environment.
+    cmd.env_clear();
+    #[cfg(unix)]
+    cmd.env("PATH", "/usr/bin:/bin");
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", root);
     }
     for (k, v) in &task.env {
         cmd.env(k, v);
