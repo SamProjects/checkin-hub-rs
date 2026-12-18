@@ -85,11 +85,18 @@ pub async fn run_daemon(
     // Keep a single next occurrence per task. A wake-up can coalesce missed
     // ticks, but a refresh must not replay a tick already dispatched.
     let sched_handle = tokio::spawn(async move {
+        let mut prune_at = Instant::now();
         let mut plans = Vec::new();
         let mut refresh = true;
         let mut refreshed = Instant::now();
         loop {
             let now = Utc::now().with_timezone(&tz);
+            if Instant::now() >= prune_at {
+                if let Err(err) = db.prune_logs(config.global.max_log_entries) {
+                    warn!(%err, "log cleanup failed");
+                }
+                prune_at = Instant::now() + Duration::from_secs(3600);
+            }
             if refresh || refreshed.elapsed() >= Duration::from_secs(60) {
                 match db.list_tasks() {
                     Ok(tasks) => {

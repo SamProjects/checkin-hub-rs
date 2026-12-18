@@ -25,6 +25,9 @@ pub struct GlobalConfig {
     pub data_dir: PathBuf,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// Set to zero for unlimited retention (the default for existing installs).
+    #[serde(default)]
+    pub max_log_entries: usize,
 }
 
 impl Default for GlobalConfig {
@@ -35,6 +38,7 @@ impl Default for GlobalConfig {
             plugins_dir: default_plugins_dir(),
             data_dir: default_data_dir(),
             timeout_secs: default_timeout_secs(),
+            max_log_entries: 0,
         }
     }
 }

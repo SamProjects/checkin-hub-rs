@@ -366,6 +366,17 @@ impl Database {
         Ok(())
     }
 
+    pub fn prune_logs(&self, limit: usize) -> Result<()> {
+        if limit == 0 { return Ok(()); }
+        let limit = i64::try_from(limit)?;
+        let conn = self.conn.lock().unwrap();
+        for table in ["run_logs", "login_logs"] {
+            conn.execute(&format!("DELETE FROM {table} WHERE id <=
+                (SELECT id FROM {table} ORDER BY id DESC LIMIT 1 OFFSET ?1)"), [limit])?;
+        }
+        Ok(())
+    }
+
     pub fn record_run(
         &self,
         task_id: Option<i64>,

@@ -6,6 +6,7 @@ default_jitter_secs = 180   # 默认随机延迟 0~180 秒防风控
 plugins_dir = "plugins"
 data_dir = "data"
 timeout_secs = 60
+max_log_entries = 2000 # 每小时分别清理运行和登录日志，0 表示不自动清理
 
 # 按需启用以下任意通知渠道
 [notify.bark]
