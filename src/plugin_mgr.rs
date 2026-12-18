@@ -2,6 +2,58 @@ use anyhow::{anyhow, Context, Result};
 use reqwest::Client;
 use std::path::{Path, PathBuf};
 
+/// Only ordinary files and real directories inside the configured plugin tree.
+/// The tree itself must be owned by the service and its trusted operator.
+pub fn script_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    anyhow::ensure!(relative.ends_with(".js"), "只允许 JavaScript 文件");
+    let mut path = root.to_path_buf();
+    let mut names = relative.split('/').peekable();
+    while let Some(name) = names.next() {
+        anyhow::ensure!(
+            !name.is_empty()
+                && !name.starts_with('.')
+                && !name.ends_with(['.', ' '])
+                && !name.contains(['\\', ':'])
+                && !name.chars().any(char::is_control)
+                && matches!(
+                    Path::new(name).components().next(),
+                    Some(std::path::Component::Normal(_))
+                ),
+            "无效的脚本路径"
+        );
+        path.push(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                let valid = if names.peek().is_some() {
+                    meta.is_dir()
+                } else {
+                    meta.is_file()
+                };
+                anyhow::ensure!(valid && !meta.is_symlink(), "脚本路径不允许链接或特殊文件");
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(path)
+}
+
+pub fn write_script(root: &Path, relative: &str, content: &str) -> Result<PathBuf> {
+    use std::io::Write;
+    let dest = script_path(root, relative)?;
+    let parent = dest.parent().context("脚本缺少父目录")?;
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".checkin-{:032x}.tmp", rand::random::<u128>()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(content.as_bytes());
+    drop(file);
+    if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, &dest)) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e.into());
+    }
+    Ok(dest)
+}
+
 #[derive(Debug, Clone)]
 pub struct PluginMeta {
     pub name: String,
@@ -28,6 +80,9 @@ pub fn list_plugins(plugins_dir: &Path) -> Result<Vec<PluginMeta>> {
 fn collect_plugins(root: &Path, dir: &Path, out: &mut Vec<PluginMeta>) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
         let path = entry.path();
         if path.is_dir() {
             collect_plugins(root, &path, out)?;
@@ -37,10 +92,7 @@ fn collect_plugins(root: &Path, dir: &Path, out: &mut Vec<PluginMeta>) -> Result
                 continue;
             }
             let rel = path.strip_prefix(root).unwrap_or(&path);
-            let rel_name = rel
-                .with_extension("")
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel_name = rel.with_extension("").to_string_lossy().replace('\\', "/");
             let mut meta = parse_source(&path, rel_name.clone(), &content);
             meta.name = rel_name;
             out.push(meta);
@@ -65,7 +117,11 @@ pub fn parse_source(path: &Path, fallback_name: String, content: &str) -> Plugin
     let mut snippet = None;
 
     for line in content.lines().take(35) {
-        let trimmed = line.trim().trim_start_matches("//").trim_start_matches('*').trim();
+        let trimmed = line
+            .trim()
+            .trim_start_matches("//")
+            .trim_start_matches('*')
+            .trim();
         if let Some(rest) = trimmed.strip_prefix("@name") {
             let v = rest.trim();
             if !v.is_empty() {
@@ -154,8 +210,5 @@ pub async fn add_plugin_from_url(
             .ok_or_else(|| anyhow!("could not infer .js filename from URL; pass --name <name>"))?
     };
 
-    let dest = plugins_dir.join(&filename);
-    std::fs::write(&dest, body)
-        .with_context(|| format!("failed to write plugin file: {}", dest.display()))?;
-    Ok(dest)
+    write_script(plugins_dir, &filename, &body)
 }

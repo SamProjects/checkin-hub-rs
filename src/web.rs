@@ -1013,11 +1013,9 @@ async fn sync_sub(
                         };
 
                         let local_rel = rel_path.strip_prefix("plugins/").unwrap_or(&rel_path);
-                        let dest = st.config.global.plugins_dir.join(&repo).join(local_rel);
-                        if let Some(parent) = dest.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        if std::fs::write(&dest, &content).is_ok() {
+                        if let Ok(dest) = plugin_mgr::write_script(
+                            &st.config.global.plugins_dir, &format!("{repo}/{local_rel}"), &content
+                        ) {
                             downloaded += 1;
                             // Any .js file exporting `run` becomes a scheduled subtask; helper modules are downloaded only
                             if sub.auto_add_cron
@@ -1228,7 +1226,7 @@ fn sanitize_script_name(name: &str) -> Option<String> {
     let decoded = urlencoding::decode(name)
         .map(|c| c.into_owned())
         .unwrap_or_else(|_| name.to_string());
-    let trimmed = decoded.trim().trim_start_matches('/').trim_end_matches(".js");
+    let trimmed = decoded.trim().trim_end_matches(".js");
     if trimmed.is_empty()
         || trimmed.contains("..")
         || trimmed.contains('\\')
@@ -1250,7 +1248,9 @@ async fn read_script(
     let Some(filename) = sanitize_script_name(&name) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "非法文件名" }))).into_response();
     };
-    let path = st.config.global.plugins_dir.join(&filename);
+    let Ok(path) = plugin_mgr::script_path(&st.config.global.plugins_dir, &filename) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     match std::fs::read_to_string(&path) {
         Ok(content) => Json(json!({ "name": name, "content": content })).into_response(),
         Err(_) => (StatusCode::NOT_FOUND, Json(json!({ "error": "脚本不存在" }))).into_response(),
@@ -1274,11 +1274,7 @@ async fn save_script(
     let Some(filename) = sanitize_script_name(&body.name) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "非法文件名" }))).into_response();
     };
-    let path = st.config.global.plugins_dir.join(&filename);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    match std::fs::write(&path, &body.content) {
+    match plugin_mgr::write_script(&st.config.global.plugins_dir, &filename, &body.content) {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1299,7 +1295,9 @@ async fn delete_script(
     let Some(filename) = sanitize_script_name(&name) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "非法文件名" }))).into_response();
     };
-    let path = st.config.global.plugins_dir.join(&filename);
+    let Ok(path) = plugin_mgr::script_path(&st.config.global.plugins_dir, &filename) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let _ = std::fs::remove_file(path);
     Json(json!({ "ok": true })).into_response()
 }

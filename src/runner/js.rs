@@ -44,17 +44,12 @@ struct JsRunOutput {
 }
 
 pub fn resolve_plugin_path(plugins_dir: &Path, plugin: &str) -> Result<PathBuf> {
-    let direct = plugins_dir.join(format!("{plugin}.js"));
-    if direct.is_file() {
-        return Ok(direct);
-    }
-    let index = plugins_dir.join(plugin).join("index.js");
-    if index.is_file() {
-        return Ok(index);
-    }
-    let raw = PathBuf::from(plugin);
-    if raw.is_file() {
-        return Ok(raw);
+    let name = plugin.strip_suffix(".js").unwrap_or(plugin);
+    for relative in [format!("{name}.js"), format!("{name}/index.js")] {
+        let path = crate::plugin_mgr::script_path(plugins_dir, &relative)?;
+        if path.is_file() {
+            return Ok(path);
+        }
     }
     Err(anyhow!(
         "plugin '{}' not found in {} (checked {}.js and {}/index.js)",
