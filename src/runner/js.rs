@@ -8,7 +8,7 @@ use md5::{Digest as _, Md5};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, Method};
 use rquickjs::function::Async;
-use rquickjs::loader::{BuiltinLoader, BuiltinResolver, FileResolver, ScriptLoader};
+use rquickjs::loader::{Resolver, ScriptLoader};
 use rquickjs::{AsyncContext, AsyncRuntime, Function, Module};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -58,6 +58,21 @@ pub fn resolve_plugin_path(plugins_dir: &Path, plugin: &str) -> Result<PathBuf> 
         plugin,
         plugin
     ))
+}
+
+struct PluginResolver(PathBuf);
+
+impl Resolver for PluginResolver {
+    fn resolve<'js>(&mut self, _: &rquickjs::Ctx<'js>, base: &str, name: &str) -> rquickjs::Result<String> {
+        let denied = || rquickjs::Error::new_resolving(base, name);
+        let module = name.strip_prefix("./").ok_or_else(denied)?;
+        let parent = Path::new(base).parent().ok_or_else(denied)?;
+        let rel = parent.strip_prefix(&self.0).map_err(|_| denied())?.join(module);
+        let file = rel.to_str().ok_or_else(denied)?.replace('\\', "/");
+        let path = crate::plugin_mgr::script_path(&self.0, &file).map_err(|_| denied())?;
+        if !path.is_file() { return Err(denied()); }
+        path.into_os_string().into_string().map_err(|_| denied())
+    }
 }
 
 const HOST_SHIM_JS: &str = r#"
@@ -152,12 +167,7 @@ pub async fn run_js_task(
     let started = std::time::Instant::now();
     let budget = Duration::from_secs(task.timeout_secs.unwrap_or(global.timeout_secs));
     runtime.set_interrupt_handler(Some(Box::new(move || started.elapsed() >= budget))).await;
-    let resolver = (
-        BuiltinResolver::default(),
-        FileResolver::default().with_path(plugin_dir.to_string_lossy().into_owned()),
-    );
-    let loader = (BuiltinLoader::default(), ScriptLoader::default());
-    runtime.set_loader(resolver, loader).await;
+    runtime.set_loader(PluginResolver(plugin_dir), ScriptLoader::default()).await;
 
     let ctx = AsyncContext::full(&runtime).await?;
     // A cookie jar belongs to one account and is created only on first use.
