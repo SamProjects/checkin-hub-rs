@@ -496,6 +496,12 @@ async fn run_task_now(
     let Ok(_permit) = crate::scheduler::WORKERS.acquire().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    Box::pin(run_reserved_task(st, id)).await
+}
+
+// Keep queued HTTP futures small. Allocate the plugin and notification
+// state machines only after a worker permit has been acquired.
+async fn run_reserved_task(st: WebState, id: i64) -> Response {
     let Some(db_task) = st.db.get_task(id).ok().flatten() else {
         return (
             StatusCode::NOT_FOUND,
