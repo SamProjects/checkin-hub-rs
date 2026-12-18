@@ -323,7 +323,7 @@ pub async fn run_js_task(
         globals.set(
             "__host_store_get",
             Function::new(qctx.clone(), move |k: String| {
-                s_get.get(&ns_get, &k).unwrap_or_default()
+                s_get.get(&ns_get, &k).map(Option::unwrap_or_default).map_err(store_error)
             })?,
         )?;
         let s_set = store.clone();
@@ -331,7 +331,7 @@ pub async fn run_js_task(
         globals.set(
             "__host_store_set",
             Function::new(qctx.clone(), move |k: String, v: String| {
-                let _ = s_set.set(&ns_set, &k, v);
+                s_set.set(&ns_set, &k, v).map_err(store_error)
             })?,
         )?;
         let s_del = store.clone();
@@ -339,7 +339,7 @@ pub async fn run_js_task(
         globals.set(
             "__host_store_del",
             Function::new(qctx.clone(), move |k: String| {
-                let _ = s_del.delete(&ns_del, &k);
+                s_del.delete(&ns_del, &k).map_err(store_error)
             })?,
         )?;
 
@@ -412,4 +412,8 @@ pub async fn run_js_task(
         summary: parsed.summary,
         details: parsed.details,
     })
+}
+
+fn store_error(err: anyhow::Error) -> rquickjs::Error {
+    rquickjs::Error::new_from_js_message("store", "sqlite", err.to_string())
 }

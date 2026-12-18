@@ -1,63 +1,86 @@
 use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Lightweight JSON-backed key-value store for plugins to persist refreshed tokens/cookies/state.
 #[derive(Debug, Clone)]
-pub struct KvStore {
-    path: PathBuf,
-    data: Arc<Mutex<HashMap<String, String>>>,
-}
+pub struct KvStore(Arc<Mutex<Connection>>);
 
 impl KvStore {
     pub fn open(data_dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)
-            .with_context(|| format!("failed to create data dir: {}", data_dir.display()))?;
-        let path = data_dir.join("store.json");
-        let map = if path.exists() {
-            let content = std::fs::read_to_string(&path)
-                .with_context(|| format!("failed to read store: {}", path.display()))?;
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            HashMap::new()
-        };
-        Ok(Self {
-            path,
-            data: Arc::new(Mutex::new(map)),
-        })
+        std::fs::create_dir_all(data_dir)?;
+        let mut db = Connection::open(data_dir.join("checkin.db"))?;
+        db.execute_batch(
+            "PRAGMA cache_size=-96; PRAGMA synchronous=NORMAL;
+            CREATE TABLE IF NOT EXISTS plugin_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS store_migrations (name TEXT PRIMARY KEY);",
+        )?;
+        let tx = db.transaction()?;
+        if tx.execute(
+            "INSERT OR IGNORE INTO store_migrations VALUES ('json-v1')",
+            [],
+        )? == 1
+        {
+            let path = data_dir.join("store.json");
+            if path.try_exists()? {
+                let values: HashMap<String, String> =
+                    serde_json::from_reader(std::fs::File::open(path)?)
+                        .context("无法导入 store.json，请检查备份")?;
+                for (key, value) in values {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO plugin_kv VALUES (?1, ?2)",
+                        params![key, value],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(Self(Arc::new(Mutex::new(db))))
     }
 
-    pub fn get(&self, namespace: &str, key: &str) -> Option<String> {
-        let full_key = format!("{namespace}:{key}");
-        self.data.lock().ok()?.get(&full_key).cloned()
+    pub fn get(&self, namespace: &str, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM plugin_kv WHERE key=?1",
+                [format!("{namespace}:{key}")],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn set(&self, namespace: &str, key: &str, value: String) -> Result<()> {
-        let full_key = format!("{namespace}:{key}");
-        let snapshot = {
-            let mut guard = self.data.lock().expect("store mutex poisoned");
-            guard.insert(full_key, value);
-            guard.clone()
-        };
-        self.persist(&snapshot)
+        self.0.lock().unwrap().execute(
+            "INSERT INTO plugin_kv VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
+            params![format!("{namespace}:{key}"), value],
+        )?;
+        Ok(())
     }
 
     pub fn delete(&self, namespace: &str, key: &str) -> Result<()> {
-        let full_key = format!("{namespace}:{key}");
-        let snapshot = {
-            let mut guard = self.data.lock().expect("store mutex poisoned");
-            guard.remove(&full_key);
-            guard.clone()
-        };
-        self.persist(&snapshot)
-    }
-
-    fn persist(&self, snapshot: &HashMap<String, String>) -> Result<()> {
-        let tmp = self.path.with_extension("json.tmp");
-        let serialized = serde_json::to_string_pretty(snapshot)?;
-        std::fs::write(&tmp, serialized)?;
-        std::fs::rename(&tmp, &self.path)?;
+        self.0.lock().unwrap().execute(
+            "DELETE FROM plugin_kv WHERE key=?1",
+            [format!("{namespace}:{key}")],
+        )?;
         Ok(())
     }
+}
+
+#[test]
+fn legacy_store_import_is_once_only() {
+    let dir = std::env::temp_dir().join(format!("checkin-kv-{}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("store.json"), r#"{"demo:key":"old"}"#).unwrap();
+    let store = KvStore::open(&dir).unwrap();
+    assert_eq!(store.get("demo", "key").unwrap().as_deref(), Some("old"));
+    store.delete("demo", "key").unwrap();
+    drop(store);
+    let store = KvStore::open(&dir).unwrap();
+    assert!(store.get("demo", "key").unwrap().is_none());
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }
