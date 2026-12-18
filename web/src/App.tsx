@@ -35,6 +35,18 @@ const GH_PROXY_PRESETS = [
   { label: "ghproxy.net", value: "https://ghproxy.net/" },
 ];
 
+function normalizePluginUrl(value: unknown): string | undefined {
+  if (typeof value !== "string" || /[\p{Cc}\\]/u.test(value)) return;
+  const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
+  if (!authority || authority.includes("@")) return;
+  try {
+    const url = new URL(value);
+    if (url.hostname && !url.username && !url.password) return url.href;
+  } catch {
+    return;
+  }
+}
+
 export default function App() {
   const [auth, setAuth] = useState<{ initialized: boolean; authenticated: boolean; username: string; version: string } | null>(null);
   const [authUser, setAuthUser] = useState("admin");
@@ -849,6 +861,7 @@ export default function App() {
       <Modal open={!!envModal} title={envModal?.id ? "编辑环境变量" : "新建环境变量"} onClose={() => setEnvModal(null)}>
         {envModal && (() => {
           const selectedPlugin = scripts.find(s => s.name === envModal.selectedPlugin);
+          const pluginUrl = normalizePluginUrl(selectedPlugin?.url);
           return (
             <form onSubmit={saveEnv}>
               {!envModal.id && scripts.length > 0 && (
@@ -888,13 +901,13 @@ export default function App() {
                     </div>
                   )}
                   {selectedPlugin.guide && (
-                    <div style={{ color: "var(--text-secondary)", marginBottom: selectedPlugin.url || selectedPlugin.snippet ? 8 : 0 }}>
+                    <div style={{ color: "var(--text-secondary)", marginBottom: pluginUrl || selectedPlugin.snippet ? 8 : 0 }}>
                       {selectedPlugin.guide}
                     </div>
                   )}
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                    {selectedPlugin.url && (
-                      <a href={selectedPlugin.url} target="_blank" rel="noreferrer" className="btn sm primary" style={{ textDecoration: "none" }}>
+                    {pluginUrl && (
+                      <a href={pluginUrl} target="_blank" rel="noreferrer" className="btn sm primary" style={{ textDecoration: "none" }}>
                         前往网站获取 ↗
                       </a>
                     )}

@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use reqwest::Client;
+use reqwest::{Client, Url};
 use std::path::{Path, PathBuf};
 
 /// Only ordinary files and real directories inside the configured plugin tree.
@@ -101,6 +101,25 @@ fn collect_plugins(root: &Path, dir: &Path, out: &mut Vec<PluginMeta>) -> Result
     Ok(())
 }
 
+fn normalize_plugin_url(value: &str) -> Option<String> {
+    if value.contains('\\') || value.chars().any(char::is_control) {
+        return None;
+    }
+    let (scheme, rest) = value.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let url = Url::parse(value).ok()?;
+    if !url.has_host() || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    Some(url.into())
+}
+
 /// Parse `@name`, `@title`, `@cron`, `@fields`, `@url`, `@guide`, `@snippet` from header comments of a JS plugin.
 pub fn parse_meta(path: &Path, fallback_name: String) -> PluginMeta {
     let content = std::fs::read_to_string(path).unwrap_or_default();
@@ -117,11 +136,12 @@ pub fn parse_source(path: &Path, fallback_name: String, content: &str) -> Plugin
     let mut snippet = None;
 
     for line in content.lines().take(35) {
-        let trimmed = line
-            .trim()
+        let header = line
+            .trim_start()
             .trim_start_matches("//")
             .trim_start_matches('*')
-            .trim();
+            .trim_start();
+        let trimmed = header.trim_end();
         if let Some(rest) = trimmed.strip_prefix("@name") {
             let v = rest.trim();
             if !v.is_empty() {
@@ -143,11 +163,8 @@ pub fn parse_source(path: &Path, fallback_name: String, content: &str) -> Plugin
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-        } else if let Some(rest) = trimmed.strip_prefix("@url") {
-            let v = rest.trim();
-            if !v.is_empty() {
-                url = Some(v.to_string());
-            }
+        } else if let Some(rest) = header.strip_prefix("@url") {
+            url = normalize_plugin_url(rest.trim_matches(' '));
         } else if let Some(rest) = trimmed.strip_prefix("@guide") {
             let v = rest.trim();
             if !v.is_empty() {
@@ -230,4 +247,48 @@ fn script_tree_accepts_only_regular_js_entries() {
         assert_eq!(list_plugins(&root).unwrap().len(), 1);
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+mod plugin_url_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_absolute_http_plugin_urls() {
+        for (value, expected) in [
+            ("HTTP://EXAMPLE.COM:80", "http://example.com/"),
+            (
+                "https://Example.com:443/a/../guide?key=value#help",
+                "https://example.com/guide?key=value#help",
+            ),
+        ] {
+            let source = format!("// @url {value}");
+            let meta = parse_source(Path::new("plugin.js"), "plugin".into(), &source);
+            assert_eq!(meta.url.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn discards_invalid_plugin_urls() {
+        for value in [
+            "javascript:alert(1)",
+            "data:text/html,hello",
+            "//example.com",
+            "/guide",
+            "https:example.com",
+            "https:///example.com",
+            "https://",
+            "https://example.com:65536",
+            "https://user:password@example.com",
+            "https://@example.com",
+            "https://example.com\\guide",
+            "https://exam\tple.com",
+            "https://example.com\t",
+            "https://example.com/\u{85}",
+        ] {
+            let source = format!("// @url {value}");
+            let meta = parse_source(Path::new("plugin.js"), "plugin".into(), &source);
+            assert_eq!(meta.url, None, "{value:?}");
+        }
+    }
 }
