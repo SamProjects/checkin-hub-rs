@@ -7,7 +7,7 @@ use crate::store::KvStore;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 use axum::Router;
 use rand::RngCore;
 use rust_embed::RustEmbed;
@@ -17,7 +17,6 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use tower_http::cors::CorsLayer;
 use tracing::info;
 
 #[derive(RustEmbed)]
@@ -127,7 +126,6 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/system/update/check", get(check_update))
         .route("/api/system/update/apply", post(apply_update))
         .fallback(static_handler)
-        .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
