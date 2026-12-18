@@ -382,7 +382,7 @@ pub async fn run_js_task(
             let json_str = qctx
                 .json_stringify(final_val)?
                 .and_then(|s| s.to_string().ok())
-                .unwrap_or_else(|| r#"{"ok":true,"summary":"done"}"#.to_string());
+                .ok_or_else(|| rquickjs::Error::new_from_js_message("run", "result", "插件缺少有效返回值"))?;
             Ok(json_str)
         }
         .await;
@@ -407,7 +407,7 @@ pub async fn run_js_task(
     .map_err(|e| anyhow!("js execution error: {e}"))?;
 
     let parsed: JsRunOutput = serde_json::from_str(&raw_result)
-        .with_context(|| format!("plugin must return {{ ok, summary, details? }}, got: {raw_result}"))?;
+        .context("插件须返回 { ok, summary, details? }")?;
 
     Ok(CheckinResult {
         account: label.to_string(),
