@@ -8,17 +8,20 @@ use tracing::{error, info};
 
 #[derive(Clone)]
 pub struct Notifier {
-    client: Client,
+    client: std::sync::OnceLock<Client>,
     config: NotifyConfig,
 }
 
 impl Notifier {
     pub fn new(config: NotifyConfig) -> Self {
-        let client = Client::builder()
+        Self { client: Default::default(), config }
+    }
+
+    fn client(&self) -> &Client {
+        self.client.get_or_init(|| Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()
-            .expect("failed to build HTTP client for notifier");
-        Self { client, config }
+            .expect("failed to build HTTP client for notifier"))
     }
 
     pub async fn send(&self, title: &str, body: &str) {
@@ -61,7 +64,7 @@ impl Notifier {
                     urlencoding::encode(&app.corpid),
                     urlencoding::encode(&app.corpsecret)
                 );
-                if let Ok(resp) = self.client.get(&token_url).send().await {
+                if let Ok(resp) = self.client().get(&token_url).send().await {
                     if let Ok(v) = resp.json::<serde_json::Value>().await {
                         if let Some(access_token) = v.get("access_token").and_then(|t| t.as_str()) {
                             let send_url = format!(
@@ -211,7 +214,7 @@ impl Notifier {
                     ntfy.topic.trim_start_matches('/')
                 );
                 let mut req = self
-                    .client
+                    .client()
                     .post(&url)
                     .header("Title", title)
                     .body(body.to_string());
@@ -272,7 +275,7 @@ impl Notifier {
     }
 
     async fn post_json(&self, channel: &str, url: &str, payload: serde_json::Value) {
-        match self.client.post(url).json(&payload).send().await {
+        match self.client().post(url).json(&payload).send().await {
             Ok(resp) if resp.status().is_success() => {
                 info!(channel, "notification sent");
             }

@@ -165,10 +165,8 @@ pub async fn run_js_task(
     runtime.set_loader(resolver, loader).await;
 
     let ctx = AsyncContext::full(&runtime).await?;
-    let http_client = Client::builder()
-        .timeout(Duration::from_secs(30))
-        .cookie_store(true)
-        .build()?;
+    // A cookie jar belongs to one account and is created only on first use.
+    let http_client = std::sync::Arc::new(tokio::sync::OnceCell::<Client>::new());
 
     let store_ns = plugin_name.to_string();
     let task_name = task.name.clone();
@@ -195,7 +193,12 @@ pub async fn run_js_task(
                         )
                         .map_err(|e| rquickjs::Error::new_from_js_message("string", "Method", e.to_string()))?;
 
-                        let mut builder = client.request(method, &req.url);
+                        let http = client.get_or_try_init(|| async {
+                            Client::builder().timeout(Duration::from_secs(30))
+                                .cookie_store(true).build()
+                        }).await.map_err(|e| rquickjs::Error::new_from_js_message(
+                            "http", "client", e.to_string()))?;
+                        let mut builder = http.request(method, &req.url);
                         if let Some(ms) = req.timeout_ms {
                             builder = builder.timeout(Duration::from_millis(ms));
                         }
