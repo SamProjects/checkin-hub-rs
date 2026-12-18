@@ -2,6 +2,8 @@ mod config;
 mod db;
 mod notify;
 mod plugin_mgr;
+#[cfg(target_os = "linux")]
+mod privilege;
 mod runner;
 mod scheduler;
 mod store;
@@ -28,6 +30,11 @@ struct Cli {
     /// Path to config.toml (optional; defaults are used if missing)
     #[arg(short, long, default_value = "config.toml", global = true)]
     config: PathBuf,
+
+    /// Linux service UID:GID, required for root if checkin-hub is absent.
+    #[cfg(target_os = "linux")]
+    #[arg(long, global = true, value_name = "UID:GID")]
+    run_as: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -80,7 +87,7 @@ enum PluginAction {
 const STARTER_CONFIG: &str = include_str!("../config.example.toml");
 
 fn load_or_default_config(path: &PathBuf) -> Result<AppConfig> {
-    if path.exists() {
+    if path.try_exists()? {
         AppConfig::load(path)
     } else {
         Ok(AppConfig {
@@ -91,15 +98,19 @@ fn load_or_default_config(path: &PathBuf) -> Result<AppConfig> {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    privilege::apply(cli.run_as.as_deref())?;
+    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(run(cli))
+}
+
+async fn run(cli: Cli) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
-
-    let cli = Cli::parse();
 
     match cli.command {
         Commands::Init => {
