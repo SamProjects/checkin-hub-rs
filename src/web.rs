@@ -217,16 +217,17 @@ async fn auth_setup(
         );
     }
     let user = body.username.trim();
-    if user.is_empty() || body.password.len() < 6 {
+    if user.is_empty() || user.contains(':') || body.password.len() < 6 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "用户名不能为空，且密码长度至少 6 位" })),
+            Json(json!({ "error": "用户名不能为空或包含冒号，且密码长度至少 6 位" })),
         );
     }
     let salt = random_hex(16);
     let hash = format!("{salt}:{}", sha256_hex(&format!("{salt}:{}", body.password)));
-    let _ = st.db.set_setting("auth_username", user);
-    let _ = st.db.set_setting("auth_password_hash", &hash);
+    if st.db.save_admin(user, &hash, &random_hex(32), true).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"初始化保存失败"})));
+    }
     let token = issue_token(&st.db, user);
     (
         StatusCode::OK,
@@ -292,17 +293,18 @@ async fn auth_change_password(
         return e.into_response();
     }
     let user = body.username.trim();
-    if user.is_empty() || body.password.len() < 6 {
+    if user.is_empty() || user.contains(':') || body.password.len() < 6 {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "用户名不能为空，且密码长度至少 6 位" })),
+            Json(json!({ "error": "用户名不能为空或包含冒号，且密码长度至少 6 位" })),
         )
             .into_response();
     }
     let salt = random_hex(16);
     let hash = format!("{salt}:{}", sha256_hex(&format!("{salt}:{}", body.password)));
-    let _ = st.db.set_setting("auth_username", user);
-    let _ = st.db.set_setting("auth_password_hash", &hash);
+    if st.db.save_admin(user, &hash, &random_hex(32), false).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     let token = issue_token(&st.db, user);
     Json(json!({ "ok": true, "token": token, "username": user })).into_response()
 }

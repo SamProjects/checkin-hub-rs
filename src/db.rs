@@ -600,6 +600,19 @@ impl Database {
         }
     }
 
+    pub fn save_admin(&self, user: &str, hash: &str, secret: &str, initial: bool) -> Result<()> {
+        let mut db = self.conn.lock().unwrap();
+        let tx = db.transaction()?;
+        if initial {
+            tx.execute("INSERT INTO settings (key,value) VALUES ('auth_password_hash',?1)", [hash])?;
+        }
+        for (key, value) in [("auth_username", user), ("auth_password_hash", hash), ("auth_secret", secret)] {
+            tx.execute("INSERT OR REPLACE INTO settings (key,value) VALUES (?1,?2)", [key,value])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
