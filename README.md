@@ -2,6 +2,14 @@
 
 用 Rust 写的轻量签到调度工具，打算用来替代青龙面板，主要跑在 ARMv7 OpenWrt 软路由和 Linux 服务器上。
 
+## 0.2.1 安全升级
+
+- 从旧版升级前停服并备份配置和整个数据目录。已有管理员无需初始化码，会话签名更新后请重新登录。旧版本容器用户请确认挂载目录权限，再升级镜像。
+- 建议使用独立非特权用户运行。主程序、配置和外部任务代码由部署管理员管理，服务账号仅需对数据和插件目录有写权限。插件目录与外部可执行文件、解释器脚本、系统配置必须分开。请勿将 Docker 套接字或主机系统目录挂载给服务。
+- 只允许执行本机 TOML 中已启用、任务名和完整参数一致的绝对路径命令。旧面板内单独创建的外部任务需要先补充本机配置。已存在数据库时请核对两个位置的名称、参数和命令。外部进程不再继承全局变量或服务进程环境，额外变量请通过该任务的 `env` 明确提供。不要在参数中存放秘密。
+- JS 模块请使用入口目录内的 `./lib/client.js` 等显式相对路径，不支持目录链接。插件会访问所声明的环境变量和网络，请只使用审核过的订阅源。宿主未提供操作系统级插件隔离。
+- 面板仅保留检查版本与官方发布页链接。请由部署管理员核对发布包后更新程序，或拉取标明版本的容器镜像。
+
 ## 为什么做这个
 
 青龙面板在软路由上太重了（Node / Python / 内存占用），但纯 Rust 写死所有签到任务又不好扩展，别人想加一个站点还得会 Rust 重新编译。
@@ -19,18 +27,17 @@
 docker run -d \
   --name checkin-hub-rs \
   --restart unless-stopped \
-  -p 5700:5700 \
-  -v $(pwd)/data:/app/data \
-  -v $(pwd)/plugins:/app/plugins \
+  --cap-drop ALL --security-opt no-new-privileges \
+  -p 127.0.0.1:5700:5700 \
+  -v checkin-data:/app/data \
+  -v checkin-plugins:/app/plugins \
   -e TZ=Asia/Shanghai \
-  ghcr.io/samprojects/checkin-hub-rs:latest
+  ghcr.io/samprojects/checkin-hub-rs:0.2.1
 ```
 
-或使用仓库里的 [docker-compose.yml](docker-compose.yml)：
+新安装请在可信的主机终端执行 `docker exec checkin-hub-rs cat /app/data/setup-code`，将初始化码填入面板。不要分享该文件或将它写入日志。既有用户应继续使用原卷和挂载目录，切勿直接用新卷替换已有数据。
 
-```bash
-docker compose up -d
-```
+如采用 [docker-compose.yml](docker-compose.yml)，先准备 `./config.toml`、`./data` 和 `./plugins`。新安装可复制 `config.example.toml`，避免覆盖原配置。容器使用 UID/GID 10001，须能读取配置和读写这两个目录。在主机端只对该服务的专用目录授权，不要开放全局写权限。确认后执行 `docker compose up -d`。默认仅在本机发布端口，远程管理请使用 SSH 隧道或可信的 HTTPS 反向代理。
 
 ### 方式 2：二进制压缩包运行（OpenWrt / Linux / Windows）
 
@@ -39,7 +46,7 @@ docker compose up -d
 - **Linux / OpenWrt**：`./start.sh`
 - **Windows**：双击 `start.bat`
 
-启动后浏览器访问 `http://127.0.0.1:5700`，首次打开需设置管理员账号与密码。
+启动后浏览器访问 `http://127.0.0.1:5700`，首次打开需读取本机数据目录内的 `setup-code` 文件（默认 `data/setup-code`），再设置管理员账号与密码。初始化完成后该码失效。
 
 ### CLI 常用命令
 
