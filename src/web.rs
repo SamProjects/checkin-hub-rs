@@ -4,8 +4,9 @@ use crate::notify::Notifier;
 use crate::plugin_mgr;
 use crate::runner::{execute_task, format_notification};
 use crate::store::KvStore;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post, put};
 use axum::Router;
@@ -137,6 +138,21 @@ fn verify_auth(db: &Database, headers: &HeaderMap) -> Result<String, (StatusCode
     Ok(user.to_string())
 }
 
+async fn reject_cross_origin_api_requests(request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    if request.uri().path().starts_with("/api/")
+        && (headers
+            .get_all("sec-fetch-site")
+            .iter()
+            .any(|value| value == "cross-site" || value == "same-site")
+            || headers.get_all(header::ORIGIN).iter().any(|value| value == "null"))
+    {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"拒绝跨源 API 请求"})))
+            .into_response();
+    }
+    next.run(request).await
+}
+
 pub fn build_router(state: WebState) -> Router {
     Router::new()
         // Auth endpoints
@@ -166,6 +182,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/system/github-proxy", get(get_github_proxy).put(save_github_proxy))
         .route("/api/system/update/check", get(check_update))
         .fallback(static_handler)
+        .layer(axum::middleware::from_fn(reject_cross_origin_api_requests))
         .layer(axum::middleware::map_response(|mut response: Response| async move {
             let headers = response.headers_mut();
             headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
@@ -1561,6 +1578,47 @@ async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl In
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn api_rejects_cross_origin_browser_requests() {
+        use hyper::service::Service;
+        use hyper_util::service::TowerToHyperService;
+
+        let dir = std::env::temp_dir().join(format!("checkin-fetch-site-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let app = TowerToHyperService::new(build_router(WebState {
+            db: Database::open(&dir).unwrap(),
+            store: KvStore::open(&dir).unwrap(),
+            config: Arc::new(toml::from_str("").unwrap()),
+            setup_code: None,
+        }));
+        for (site, origin, expected) in [
+            (Some("cross-site"), None, StatusCode::FORBIDDEN),
+            (Some("same-site"), None, StatusCode::FORBIDDEN),
+            (Some("same-origin"), Some("null"), StatusCode::FORBIDDEN),
+            (None, Some("null"), StatusCode::FORBIDDEN),
+            (None, None, StatusCode::OK),
+            (Some("none"), None, StatusCode::OK),
+            (Some("same-origin"), Some("https://proxy.example"), StatusCode::OK),
+        ] {
+            let mut request = Request::builder().uri("/api/auth/status");
+            if let Some(site) = site {
+                request = request.header("sec-fetch-site", site);
+            }
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            let response = app.call(request.body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), expected, "{site:?}, {origin:?}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+            assert_eq!(response.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(response.headers()[header::X_FRAME_OPTIONS], "DENY");
+            assert!(response.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+        }
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn bootstrap_and_session_lifecycle() {
