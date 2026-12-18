@@ -1394,19 +1394,35 @@ async fn get_notify(State(st): State<WebState>, headers: HeaderMap) -> impl Into
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
     }
-    Json(st.db.get_notify_config(&st.config.notify)).into_response()
+    let settings = json!(st.db.get_notify_config(&st.config.notify));
+    let channels: std::collections::BTreeMap<_, _> = settings.as_object().into_iter()
+        .flatten().filter_map(|(key, value)| {
+            value.get("enabled")?.as_bool().map(|flag| (key, flag))
+        }).collect();
+    Json(json!({"channels":channels})).into_response()
 }
 
 async fn save_notify(
     State(st): State<WebState>,
     headers: HeaderMap,
-    Json(body): Json<NotifyConfig>,
+    Json(body): Json<serde_json::Value>,
 ) -> impl IntoResponse {
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
     }
-    let json_str = serde_json::to_string(&body).unwrap_or_default();
-    let _ = st.db.set_setting("notify", &json_str);
+    let Some(patch) = body.as_object() else { return StatusCode::BAD_REQUEST.into_response() };
+    let mut settings = json!(st.db.get_notify_config(&st.config.notify));
+    // Replace complete channels only. Never send an existing secret to a new URL.
+    for (name, channel) in patch {
+        let Some(current) = settings.get_mut(name) else { return StatusCode::BAD_REQUEST.into_response() };
+        *current = channel.clone();
+    }
+    let Ok(updated) = serde_json::from_value::<NotifyConfig>(settings) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error":"请完整填写要替换的通知渠道"}))).into_response();
+    };
+    if st.db.set_setting("notify", &json!(updated).to_string()).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     Json(json!({ "ok": true })).into_response()
 }
 

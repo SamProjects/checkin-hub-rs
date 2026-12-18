@@ -13,8 +13,6 @@ import {
   RefreshCw,
   Trash2,
   Pencil,
-  Eye,
-  EyeOff,
   CheckCircle2,
   XCircle,
   Zap,
@@ -114,31 +112,20 @@ export default function App() {
   const loadLogs = async () => setLogs(await api("/api/logs?limit=100"));
   const loadLoginLogs = async () => setLoginLogs(await api("/api/auth/logs"));
 
+  const [channels, setChannels] = useState<Record<string, boolean>>({});
   const loadNotify = async () => {
-    const n = await api("/api/notify");
-    setNotifyForm({
-      bark_url: n.bark?.url || "",
-      bark_group: n.bark?.group || "",
-      sc_key: n.serverchan?.send_key || "",
-      fs_url: n.feishu?.webhook_url || "",
-      wecom_url: n.wecom?.webhook_url || "",
-      wecom_am: n.wecom_app ? [n.wecom_app.corpid, n.wecom_app.corpsecret, n.wecom_app.touser, n.wecom_app.agentid].join(",") : "",
-      ding_url: n.dingtalk?.webhook_url || "",
-      ding_secret: n.dingtalk?.secret || "",
-      tg_token: n.telegram?.bot_token || "",
-      tg_chat: n.telegram?.chat_id || "",
-      tg_base: n.telegram?.api_base || "",
-      pp_token: n.pushplus?.token || "",
-      wx_token: n.wxpusher?.app_token || "",
-      wx_uids: n.wxpusher?.uids || "",
-      gotify_url: n.gotify?.url || "",
-      gotify_token: n.gotify?.token || "",
-      ntfy_url: n.ntfy?.url || "",
-      ntfy_topic: n.ntfy?.topic || "",
-      deer_key: n.pushdeer?.key || "",
-      pushme_key: n.pushme?.key || "",
-      webhook_url: n.webhook?.url || "",
-    });
+    const data = await api("/api/notify");
+    setChannels(data.channels);
+    setNotifyForm({});
+  };
+
+  const updateChannels = async (changes: Record<string, unknown>) => {
+    try {
+      await api("/api/notify", { method: "PUT", body: JSON.stringify(changes) });
+      setNotifyForm({});
+      await loadNotify();
+      toast("通知配置已保存");
+    } catch (err: any) { toast(err.message); }
   };
 
   const switchTab = (next: TabKey) => {
@@ -347,8 +334,14 @@ export default function App() {
       pushme: v("pushme_key") ? { enabled: true, key: v("pushme_key") } : null,
       webhook: v("webhook_url") ? { enabled: true, url: v("webhook_url") } : null,
     };
-    await api("/api/notify", { method: "PUT", body: JSON.stringify(payload) });
-    toast("通知配置已保存");
+    if ((v("wecom_am") && !payload.wecom_app) || ((v("tg_token") || v("tg_chat") || v("tg_base")) && !payload.telegram)
+      || ((v("gotify_url") || v("gotify_token")) && !payload.gotify) || ((v("ntfy_url") || v("ntfy_topic")) && !payload.ntfy)
+      || (v("bark_group") && !payload.bark) || (v("wx_uids") && !payload.wxpusher) || (v("ding_secret") && !payload.dingtalk)) {
+      return toast("请完整填写需要替换的渠道");
+    }
+    const changes = Object.fromEntries(Object.entries(payload).filter(([, channel]) => channel !== null));
+    if (!Object.keys(changes).length) return toast("请填写需要新增或替换的渠道");
+    await updateChannels(changes);
   };
 
   return (
@@ -708,6 +701,13 @@ export default function App() {
 
             {settingTab === "notify" && (
               <>
+                <p className="page-sub">已保存的凭证不会回显。留空保留原渠道，修改时请完整重填该渠道。移除会立即生效。</p>
+                <div className="task-filters">
+                  {Object.entries(channels).map(([name, enabled]) =>
+                    <button key={name} onClick={() => {
+                      if (confirm(`移除 ${name} 的已保存配置？未保存的内容将丢失。`)) updateChannels({[name]: null});
+                    }}>{name} · {enabled ? "已启用" : "停用"} <Trash2 size={13}/></button>)}
+                </div>
                 <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginBottom: 14 }}>
                   <button className="btn" onClick={async () => { await api("/api/notify/test", { method: "POST" }); toast("测试通知已发送"); }}><Send size={14} /> 发送测试通知</button>
                   <button className="btn primary" onClick={saveNotify}><Save size={14} /> 保存配置</button>
@@ -1054,7 +1054,7 @@ function NotifyField({ label, k, form, setForm, placeholder }: { label: string; 
   return (
     <div className="field">
       <label>{label}</label>
-      <input type="text" value={form[k] || ""} onChange={e => setForm((f: any) => ({ ...f, [k]: e.target.value }))} placeholder={placeholder} />
+      <input type="password" autoComplete="new-password" value={form[k] || ""} onChange={e => setForm((f: any) => ({ ...f, [k]: e.target.value }))} placeholder={placeholder} />
     </div>
   );
 }
