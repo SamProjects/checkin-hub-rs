@@ -35,13 +35,13 @@ const GH_PROXY_PRESETS = [
   { label: "ghproxy.net", value: "https://ghproxy.net/" },
 ];
 
-function normalizePluginUrl(value: unknown): string | undefined {
+function normalizePluginUrl(value: unknown): URL | undefined {
   if (typeof value !== "string" || /[\p{Cc}\\]/u.test(value)) return;
   const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
   if (!authority || authority.includes("@")) return;
   try {
     const url = new URL(value);
-    if (url.hostname && !url.username && !url.password) return url.href;
+    if (url.hostname && !url.username && !url.password) return url;
   } catch {
     return;
   }
@@ -905,20 +905,18 @@ export default function App() {
                       {selectedPlugin.guide}
                     </div>
                   )}
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                    {pluginUrl && (
-                      <a href={pluginUrl} target="_blank" rel="noreferrer" className="btn sm primary" style={{ textDecoration: "none" }}>
-                        前往网站获取 ↗
-                      </a>
-                    )}
-                    {selectedPlugin.snippet && (
-                      <button type="button" className="btn sm" onClick={() => { navigator.clipboard?.writeText(selectedPlugin.snippet); toast("已复制 F12 Console 代码"); }}>
-                        复制 F12 获取代码
-                      </button>
-                    )}
-                  </div>
+                  {pluginUrl && (
+                    <a href={pluginUrl.href} target="_blank" rel="noreferrer" className="btn sm primary" style={{ textDecoration: "none", overflowWrap: "anywhere" }}>
+                      前往 {pluginUrl.host} ↗
+                    </a>
+                  )}
                   {selectedPlugin.snippet && (
-                    <pre className="log-pre" style={{ marginTop: 8, fontSize: 11.5 }}>{selectedPlugin.snippet}</pre>
+                    <div style={{ marginTop: 8 }}>
+                      <p style={{ color: "var(--text-secondary)", margin: "0 0 8px" }}>
+                        这段代码由插件提供，可能读取登录凭据。请勿在浏览器控制台执行未经审核的代码。
+                      </p>
+                      <pre className="log-pre" style={{ fontSize: 11.5 }}>{selectedPlugin.snippet}</pre>
+                    </div>
                   )}
                 </div>
               )}
