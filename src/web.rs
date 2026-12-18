@@ -89,7 +89,8 @@ fn issue_token(db: &Database, username: &str) -> String {
     let secret = get_or_init_secret(db);
     let exp = chrono::Utc::now().timestamp() + 7 * 86400;
     let payload = format!("{username}:{exp}");
-    let sig = sha256_hex(&format!("{payload}:{secret}"));
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+    let sig = hex::encode(ring::hmac::sign(&key, payload.as_bytes()));
     format!("{payload}:{sig}")
 }
 
@@ -120,9 +121,14 @@ fn verify_auth(db: &Database, headers: &HeaderMap) -> Result<String, (StatusCode
             Json(json!({ "error": "登录已过期，请重新登录" })),
         ));
     }
-    let secret = get_or_init_secret(db);
-    let expected = sha256_hex(&format!("{user}:{exp}:{secret}"));
-    if sig != expected {
+    let verified = db.get_setting("auth_secret").ok().flatten()
+        .filter(|secret| secret.len() == 64)
+        .is_some_and(|secret| {
+            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+            let Ok(bytes) = hex::decode(sig) else { return false };
+            ring::hmac::verify(&key, format!("{user}:{exp_str}").as_bytes(), &bytes).is_ok()
+        });
+    if !verified || db.get_setting("auth_username").ok().flatten().as_deref() != Some(user) {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "令牌校验失败" })),
