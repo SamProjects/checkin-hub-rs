@@ -59,7 +59,6 @@ export default function App() {
   const [theme, setTheme] = useState(localStorage.getItem("checkin_theme") || "system");
   const [ghProxy, setGhProxy] = useState("");
   const [updateInfo, setUpdateInfo] = useState<any>(null);
-  const [updating, setUpdating] = useState(false);
 
   // Modals
   const [taskModal, setTaskModal] = useState<any | null>(null);
@@ -664,9 +663,9 @@ export default function App() {
                 </div>
 
                 <div className="card">
-                  <div className="card-header"><h3 className="card-title">应用在线更新</h3></div>
+                  <div className="card-header"><h3 className="card-title">版本检查</h3></div>
                   <p style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 0 }}>
-                    当前版本：<strong className="mono">v{auth.version}</strong>（更新仅替换程序二进制，不会覆盖 config.toml 与数据）。
+                    当前版本：<strong className="mono">v{auth.version}</strong>。请由主机管理员备份数据后更新程序或容器。
                   </p>
                   <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
                     <button className="btn" onClick={async () => {
@@ -677,17 +676,9 @@ export default function App() {
                         toast(info.has_update ? `发现新版本 ${info.latest}` : "当前已是最新版本");
                       } catch (err: any) { toast(err.message); }
                     }}><RefreshCw size={14} /> 检查更新</button>
-                    {updateInfo?.has_update && updateInfo?.asset_url && (
-                      <button className="btn primary" disabled={updating} onClick={async () => {
-                        if (!confirm(`确认更新到 ${updateInfo.latest} 并重启服务？`)) return;
-                        setUpdating(true);
-                        toast("正在下载并替换二进制，请稍候...");
-                        try {
-                          const r = await api("/api/system/update/apply", { method: "POST", body: JSON.stringify({ asset_url: updateInfo.asset_url }) });
-                          toast(r.message || "更新成功，正在重启");
-                        } catch (err: any) { toast(err.message); }
-                        finally { setUpdating(false); }
-                      }}>一键更新到 {updateInfo.latest}</button>
+                    {updateInfo?.has_update && (
+                      <a className="btn primary" href="https://github.com/SamProjects/checkin-hub-rs/releases/latest"
+                         target="_blank" rel="noopener noreferrer">前往官方发布页</a>
                     )}
                   </div>
                   {updateInfo && (
