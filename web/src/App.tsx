@@ -49,6 +49,7 @@ export default function App() {
 
   const [dashboard, setDashboard] = useState<any>(null);
   const [tasks, setTasks] = useState<any[]>([]);
+  const [taskFilter, setTaskFilter] = useState("全部");
   const [taskSearch, setTaskSearch] = useState("");
   const [subs, setSubs] = useState<any[]>([]);
   const [envs, setEnvs] = useState<any[]>([]);
@@ -198,11 +199,27 @@ export default function App() {
     { key: "settings", label: "通知与设置", icon: <Settings size={17} /> },
   ];
 
+  const filters: Record<string, (task: any) => boolean> = {
+    全部: () => true,
+    运行中: t => t.active,
+    失败: t => t.last_status === "fail",
+    已禁用: t => !t.enabled,
+  };
+  const visibleTasks = tasks.filter(t => filters[taskFilter](t) &&
+    [t.name, t.labels, t.plugin, t.subscription_name].some(v =>
+      v?.toLowerCase().includes(taskSearch.trim().toLowerCase())));
+  const localTime = (iso?: string) => iso ? new Date(iso).toLocaleString("zh-CN", {
+    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hour12: false
+  }) : "—";
+
   const openTaskForm = (t?: any) => {
     const unit = t?.jitter_unit || "s";
     const mult = unit === "h" ? 3600 : unit === "m" ? 60 : 1;
     setTaskModal({
       id: t?.id || null,
+      argsText: (t?.args || []).join("\n"),
+      timeout: t?.timeout_secs ?? 60,
       name: t?.name || "",
       task_type: t?.task_type || "js",
       plugin: t?.plugin || "",
@@ -210,7 +227,7 @@ export default function App() {
       cron: t?.cron || "15 8 * * *",
       labels: t?.labels || "未分类",
       subscription_name: t?.subscription_name || "",
-      jitter_val: t ? Math.round((t.jitter_secs || 0) / mult) : 120,
+      jitter_val: t ? (t.jitter_secs || 0) / mult : 120,
       jitter_unit: unit,
     });
   };
@@ -220,13 +237,15 @@ export default function App() {
     const mult = taskModal.jitter_unit === "h" ? 3600 : taskModal.jitter_unit === "m" ? 60 : 1;
     const payload = {
       name: taskModal.name.trim(),
+      args: taskModal.argsText === "" ? [] : taskModal.argsText.split("\n"),
+      timeout_secs: Number(taskModal.timeout),
       task_type: taskModal.task_type,
       plugin: taskModal.plugin.trim() || null,
       command: taskModal.command.trim() || null,
       cron: taskModal.cron.trim(),
       labels: taskModal.labels.trim() || "未分类",
       subscription_name: taskModal.subscription_name.trim() || null,
-      jitter_secs: (Number(taskModal.jitter_val) || 0) * mult,
+      jitter_secs: Math.round((Number(taskModal.jitter_val) || 0) * mult),
       jitter_unit: taskModal.jitter_unit,
     };
     try {
@@ -409,32 +428,36 @@ export default function App() {
         {tab === "tasks" && (
           <>
             <div className="page-header">
-              <div><h1>定时任务</h1><div className="page-sub">支持 QuickJS 插件与外部程序，可配置防风控随机浮动时间</div></div>
+              <div><h1>定时任务</h1><div className="page-sub">计划时间按浏览器时区显示，实际执行可能有随机延迟</div></div>
               <div className="toolbar">
-                <input type="text" placeholder="搜索任务..." value={taskSearch} onChange={e => setTaskSearch(e.target.value)} style={{ width: 200 }} />
+                <input type="text" placeholder="搜索任务、标签或插件" value={taskSearch} onChange={e => setTaskSearch(e.target.value)} style={{ width: 200 }} />
                 <button className="btn primary" onClick={() => openTaskForm()}><Plus size={15} /> 新建任务</button>
               </div>
             </div>
-            <div className="card table-wrap">
+            <div className="task-filters">
+              {Object.entries(filters).map(([label, test]) => <button key={label} aria-pressed={label === taskFilter}
+                onClick={() => setTaskFilter(label)}>{label} <b>{tasks.filter(test).length}</b></button>)}
+              <button aria-label="刷新任务" onClick={loadTasks}><RefreshCw size={15} /></button>
+            </div>
+            <div className="card table-wrap task-table">
               <table>
-                <thead><tr><th>名称</th><th>脚本 / 命令</th><th>Cron</th><th>随机浮动</th><th>关联订阅</th><th>状态</th><th>最近执行</th><th>操作</th></tr></thead>
+                <thead><tr><th>任务 / 来源</th><th>计划 / 延迟</th><th>下次计划</th><th>最近执行</th><th>操作</th></tr></thead>
                 <tbody>
-                  {tasks.filter(t => t.name.toLowerCase().includes(taskSearch.toLowerCase())).map(t => (
+                  {!visibleTasks.length && <tr><td colSpan={5}>暂无符合条件的任务</td></tr>}
+                  {visibleTasks.map(t => (
                     <tr key={t.id}>
-                      <td><strong>{t.name}</strong></td>
-                      <td className="mono">{t.task_type === "js" ? (t.plugin || "-") : (t.command || "-")}</td>
-                      <td className="mono">{t.cron}</td>
-                      <td><span className="badge neutral mono">{fmtJitter(t.jitter_secs, t.jitter_unit)}</span></td>
-                      <td>{t.subscription_name ? <span className="badge accent">{t.subscription_name}</span> : "-"}</td>
-                      <td><span className={`badge ${t.enabled ? "ok" : "neutral"}`}>{t.enabled ? "已启用" : "已禁用"}</span></td>
-                      <td className="mono">{t.last_status ? <><span className={`badge ${t.last_status === "ok" ? "ok" : "fail"}`}>{t.last_status}</span> {fmtMs(t.last_duration_ms)}</> : "-"}</td>
-                      <td style={{ display: "flex", gap: 6 }}>
-                        <button className="btn sm primary" onClick={() => runTask(t)}><Play size={12} /> 运行</button>
+                      <td><strong>{t.name}</strong> {!t.enabled && <span className="badge neutral">停用</span>}
+                        <small>{[t.plugin || t.command, t.subscription_name, t.labels].filter(Boolean).join(" · ")}</small></td>
+                      <td data-label="计划"><span className="mono">{t.cron}</span><small>延迟 {fmtJitter(t.jitter_secs, t.jitter_unit)}</small></td>
+                      <td data-label="下次计划">{localTime(t.next_run_at)}</td>
+                      <td data-label="最近执行">{t.last_status ? <><span className={`badge ${t.last_status === "ok" ? "ok" : "fail"}`}>{t.last_status === "ok" ? "成功" : "失败"}</span> {fmtMs(t.last_duration_ms)}</> : "暂无记录"}<small>{localTime(t.last_run_at)}</small></td>
+                      <td><div className="task-actions">
+                        <button className="btn sm primary" disabled={t.active} onClick={() => runTask(t)}><Play size={12} /> {t.active ? "已排队或执行中" : "运行"}</button>
                         <button className="btn sm" onClick={() => viewTaskLatestLog(t.name)}><ScrollText size={12} /> 日志</button>
                         <button className="btn sm" onClick={async () => { await api(`/api/tasks/${t.id}/toggle`, { method: "POST", body: JSON.stringify({ enabled: !t.enabled }) }); loadTasks(); }}>{t.enabled ? "禁用" : "启用"}</button>
                         <button className="btn sm icon-only" onClick={() => openTaskForm(t)} title="编辑"><Pencil size={13} /></button>
                         <button className="btn sm icon-only danger" onClick={async () => { if (confirm("确认删除？")) { await api(`/api/tasks/${t.id}`, { method: "DELETE" }); loadTasks(); } }} title="删除"><Trash2 size={13} /></button>
-                      </td>
+                      </div></td>
                     </tr>
                   ))}
                 </tbody>
@@ -765,7 +788,10 @@ export default function App() {
             {taskModal.task_type === "js"
               ? <div className="field"><label>插件名 (plugins/*.js)</label><input type="text" value={taskModal.plugin} onChange={e => setTaskModal({ ...taskModal, plugin: e.target.value })} placeholder="smzdm" /></div>
               : <div className="field"><label>命令路径</label><input type="text" value={taskModal.command} onChange={e => setTaskModal({ ...taskModal, command: e.target.value })} /></div>}
-            <div className="field"><label>Cron 表达式 (5位或6位)</label><input type="text" className="mono" value={taskModal.cron} onChange={e => setTaskModal({ ...taskModal, cron: e.target.value })} required /></div>
+            {taskModal.task_type === "exec" && <div className="field"><label>命令参数（每行一个）</label>
+              <textarea value={taskModal.argsText} onChange={e => setTaskModal({...taskModal, argsText: e.target.value})} /></div>}
+            <div className="field"><label>超时（秒）</label><input required type="number" min="1" value={taskModal.timeout} onChange={e => setTaskModal({...taskModal, timeout: e.target.value})} /></div>
+            <div className="field"><label>Cron 表达式（5、6 或 7 段）</label><input type="text" className="mono" value={taskModal.cron} onChange={e => setTaskModal({ ...taskModal, cron: e.target.value })} required /></div>
             <div className="field"><label>标签 / 关联订阅</label>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 <input type="text" value={taskModal.labels} onChange={e => setTaskModal({ ...taskModal, labels: e.target.value })} placeholder="标签" />
@@ -774,7 +800,7 @@ export default function App() {
             </div>
             <div className="field"><label>随机浮动时间 (避免集中触发被风控)</label>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 110px", gap: 8 }}>
-                <input type="number" min={0} value={taskModal.jitter_val} onChange={e => setTaskModal({ ...taskModal, jitter_val: Number(e.target.value) })} />
+                <input type="number" min={0} step="any" value={taskModal.jitter_val} onChange={e => setTaskModal({ ...taskModal, jitter_val: Number(e.target.value) })} />
                 <select value={taskModal.jitter_unit} onChange={e => setTaskModal({ ...taskModal, jitter_unit: e.target.value })}>
                   <option value="s">秒 (s)</option>
                   <option value="m">分钟 (m)</option>
