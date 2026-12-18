@@ -307,6 +307,7 @@ impl Database {
     ) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         let args_json = serde_json::to_string(args)?;
+        crate::scheduler::CHANGED.notify_one();
         let labels = if labels.trim().is_empty() {
             "未分类"
         } else {
@@ -340,12 +341,14 @@ impl Database {
             "UPDATE tasks SET enabled = ?1 WHERE id = ?2",
             params![enabled as i64, id],
         )?;
+        crate::scheduler::CHANGED.notify_one();
         Ok(())
     }
 
     pub fn delete_task(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        crate::scheduler::CHANGED.notify_one();
         Ok(())
     }
 

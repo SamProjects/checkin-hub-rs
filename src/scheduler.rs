@@ -27,9 +27,10 @@ pub fn parse_cron(expr: &str) -> Result<Schedule> {
             ))
         }
     };
-    Schedule::from_str(&normalized)
-        .map_err(|e| anyhow!("invalid cron expression '{expr}': {e}"))
+    Schedule::from_str(&normalized).map_err(|e| anyhow!("invalid cron expression '{expr}': {e}"))
 }
+
+pub static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub async fn run_daemon(
     config: Arc<AppConfig>,
@@ -56,59 +57,110 @@ pub async fn run_daemon(
         }
     });
 
-    // Dynamic minute-tick scheduler reading enabled tasks from SQLite so UI changes take effect immediately
+    // Keep a single next occurrence per task. A wake-up can coalesce missed
+    // ticks, but a refresh must not replay a tick already dispatched.
     let sched_handle = tokio::spawn(async move {
-        let mut last_minute = String::new();
+        let mut plans = Vec::new();
+        let mut refresh = true;
+        let mut refreshed = Instant::now();
         loop {
             let now = Utc::now().with_timezone(&tz);
-            let cur_minute = now.format("%Y-%m-%d %H:%M").to_string();
-            if cur_minute != last_minute {
-                last_minute = cur_minute;
-                if let Ok(tasks) = db.list_tasks() {
-                    let window_start = now - chrono::Duration::seconds(59);
-                    for db_task in tasks.into_iter().filter(|t| t.enabled) {
-                        if let Ok(schedule) = parse_cron(&db_task.cron) {
-                            if let Some(next) = schedule.after(&window_start).next() {
-                                if next <= now {
-                                    let db_c = db.clone();
-                                    let store_c = store.clone();
-                                    let cfg_c = Arc::clone(&config);
-                                    tokio::spawn(async move {
-                                        if db_task.jitter_secs > 0 {
-                                            let jitter = rand::thread_rng()
-                                                .gen_range(0..=db_task.jitter_secs as u64);
-                                            if jitter > 0 {
-                                                info!(task = %db_task.name, jitter_secs = jitter, "applying random jitter");
-                                                sleep(Duration::from_secs(jitter)).await;
-                                            }
-                                        }
-                                        let task_cfg = db_task.to_task_config(&cfg_c);
-                                        let env_map = db_c.enabled_env_map().unwrap_or_default();
-                                        let started = Instant::now();
-                                        match execute_task(&task_cfg, &cfg_c.global, &store_c, &env_map).await {
-                                            Ok(results) => {
-                                                let dur_ms = started.elapsed().as_millis() as i64;
-                                                let all_ok = results.iter().all(|r| r.ok);
-                                                let (title, body) = format_notification(&db_task.name, &results);
-                                                let _ = db_c.record_run(Some(db_task.id), &db_task.name, all_ok, dur_ms, &title, &body);
-                                                let notify_cfg = db_c.get_notify_config(&cfg_c.notify);
-                                                Notifier::new(notify_cfg).send(&title, &body).await;
-                                            }
-                                            Err(err) => {
-                                                let dur_ms = started.elapsed().as_millis() as i64;
-                                                let msg = err.to_string();
-                                                warn!(task = %db_task.name, error = %msg, "scheduled task failed");
-                                                let _ = db_c.record_run(Some(db_task.id), &db_task.name, false, dur_ms, "执行异常", &msg);
-                                            }
-                                        }
-                                    });
-                                }
-                            }
+            if refresh || refreshed.elapsed() >= Duration::from_secs(60) {
+                match db.list_tasks() {
+                    Ok(tasks) => {
+                        let mut old: std::collections::HashMap<_, _> = plans
+                            .drain(..)
+                            .map(|(id, expr, schedule, next)| ((id, expr), (schedule, next)))
+                            .collect();
+                        for task in tasks.into_iter().filter(|t| t.enabled) {
+                            let key = (task.id, task.cron);
+                            let (schedule, next) = if let Some(plan) = old.remove(&key) {
+                                plan
+                            } else {
+                                let schedule = match parse_cron(&key.1) {
+                                    Ok(s) => s,
+                                    Err(err) => {
+                                        warn!(%err);
+                                        continue;
+                                    }
+                                };
+                                let next = schedule.after(&now).next();
+                                (schedule, next)
+                            };
+                            plans.push((key.0, key.1, schedule, next));
                         }
+                        refreshed = Instant::now();
                     }
+                    Err(err) => warn!(%err, "cannot refresh schedule"),
                 }
             }
-            sleep(Duration::from_secs(5)).await;
+            let mut wait = Duration::from_secs(60);
+            for (id, _, schedule, next) in &mut plans {
+                let Some(due) = *next else { continue };
+                if due > now {
+                    wait = wait.min((due - now).to_std().unwrap_or_default());
+                    continue;
+                }
+                *next = schedule.after(&now).next();
+                if let Some(t) = *next {
+                    wait = wait.min((t - now).to_std().unwrap_or_default());
+                }
+                let Ok(Some(db_task)) = db.get_task(*id) else {
+                    continue;
+                };
+                if !db_task.enabled {
+                    continue;
+                }
+                let db_c = db.clone();
+                let store_c = store.clone();
+                let cfg_c = Arc::clone(&config);
+                tokio::spawn(async move {
+                    if db_task.jitter_secs > 0 {
+                        let jitter = rand::thread_rng().gen_range(0..=db_task.jitter_secs as u64);
+                        if jitter > 0 {
+                            info!(task = %db_task.name, jitter_secs = jitter, "applying random jitter");
+                            sleep(Duration::from_secs(jitter)).await;
+                        }
+                    }
+                    let task_cfg = db_task.to_task_config(&cfg_c);
+                    let env_map = db_c.enabled_env_map().unwrap_or_default();
+                    let started = Instant::now();
+                    match execute_task(&task_cfg, &cfg_c.global, &store_c, &env_map).await {
+                        Ok(results) => {
+                            let dur_ms = started.elapsed().as_millis() as i64;
+                            let all_ok = results.iter().all(|r| r.ok);
+                            let (title, body) = format_notification(&db_task.name, &results);
+                            let _ = db_c.record_run(
+                                Some(db_task.id),
+                                &db_task.name,
+                                all_ok,
+                                dur_ms,
+                                &title,
+                                &body,
+                            );
+                            let notify_cfg = db_c.get_notify_config(&cfg_c.notify);
+                            Notifier::new(notify_cfg).send(&title, &body).await;
+                        }
+                        Err(err) => {
+                            let dur_ms = started.elapsed().as_millis() as i64;
+                            let msg = err.to_string();
+                            warn!(task = %db_task.name, error = %msg, "scheduled task failed");
+                            let _ = db_c.record_run(
+                                Some(db_task.id),
+                                &db_task.name,
+                                false,
+                                dur_ms,
+                                "执行异常",
+                                &msg,
+                            );
+                        }
+                    }
+                });
+            }
+            refresh = tokio::select! {
+                _ = CHANGED.notified() => true,
+                _ = sleep(wait.saturating_sub((Utc::now() - now.with_timezone(&Utc)).to_std().unwrap_or_default())) => false,
+            };
         }
     });
 
