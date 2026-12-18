@@ -28,6 +28,10 @@ pub struct GlobalConfig {
     /// Set to zero for unlimited retention (the default for existing installs).
     #[serde(default)]
     pub max_log_entries: usize,
+    #[serde(default)]
+    pub lock_plugins: bool,
+    #[serde(default)]
+    pub plugin_env: Option<HashMap<String, Vec<String>>>,
 }
 
 impl Default for GlobalConfig {
@@ -39,6 +43,8 @@ impl Default for GlobalConfig {
             data_dir: default_data_dir(),
             timeout_secs: default_timeout_secs(),
             max_log_entries: 0,
+            lock_plugins: false,
+            plugin_env: None,
         }
     }
 }

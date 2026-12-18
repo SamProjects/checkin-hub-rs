@@ -4,6 +4,8 @@
 timezone = "Asia/Shanghai"
 default_jitter_secs = 180   # 默认随机延迟 0~180 秒防风控
 plugins_dir = "plugins"
+# lock_plugins = true  # 禁用在线修改、删除脚本和订阅同步
+# plugin_env = { "example/demo" = ["EXAMPLE_TOKEN"] } # 设置后自动锁定插件，未列出的入口不获全局变量
 data_dir = "data"
 timeout_secs = 60
 max_log_entries = 2000 # 每小时分别清理运行和登录日志，0 表示不自动清理

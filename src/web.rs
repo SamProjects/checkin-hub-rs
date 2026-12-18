@@ -998,6 +998,9 @@ async fn sync_sub(
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
     }
+    if st.config.global.lock_plugins || st.config.global.plugin_env.is_some() {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"本机已锁定插件，请由部署管理员维护脚本"}))).into_response();
+    }
     let subs = st.db.list_subscriptions().unwrap_or_default();
     let Some(sub) = subs.into_iter().find(|s| s.id == id) else {
         return (
@@ -1342,6 +1345,9 @@ async fn save_script(
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
     }
+    if st.config.global.lock_plugins || st.config.global.plugin_env.is_some() {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"本机已锁定插件，请由部署管理员维护脚本"}))).into_response();
+    }
     let Some(filename) = sanitize_script_name(&body.name) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "非法文件名" }))).into_response();
     };
@@ -1362,6 +1368,9 @@ async fn delete_script(
 ) -> impl IntoResponse {
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
+    }
+    if st.config.global.lock_plugins || st.config.global.plugin_env.is_some() {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"本机已锁定插件，请由部署管理员维护脚本"}))).into_response();
     }
     let Some(filename) = sanitize_script_name(&name) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "非法文件名" }))).into_response();

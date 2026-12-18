@@ -179,6 +179,11 @@ pub async fn run_js_task(
     let meta = crate::plugin_mgr::parse_source(&plugin_path, plugin_name.to_owned(), &plugin_source);
     let mut scoped = std::collections::BTreeMap::new();
     for field in &meta.fields {
+        if let Some(policy) = &global.plugin_env {
+            if !policy.get(plugin_name).is_some_and(|fields| fields.contains(field)) {
+                continue;
+            }
+        }
         if let Some(value) = env_map.get(field) {
             scoped.insert(field, value);
         }
