@@ -171,7 +171,15 @@ pub async fn run_js_task(
     let store_ns = plugin_name.to_string();
     let task_name = task.name.clone();
     let account_json = serde_json::to_string(account)?;
-    let env_json = serde_json::to_string(env_map)?;
+    let meta = crate::plugin_mgr::parse_meta(&plugin_path, plugin_name.to_owned());
+    let mut scoped = std::collections::BTreeMap::new();
+    for field in &meta.fields {
+        if let Some(value) = env_map.get(field) {
+            scoped.insert(field, value);
+        }
+    }
+    scoped.extend(task.env.iter());
+    let env_json = serde_json::to_string(&scoped)?;
     let module_name = plugin_path.to_string_lossy().into_owned();
 
     let raw_result: String = rquickjs::async_with!(ctx => |qctx| {
