@@ -239,13 +239,34 @@ export default function App() {
     } catch (err: any) { toast(err.message); }
   };
 
-  const runTask = async (id: number) => {
-    toast("正在执行任务...");
+  const runTask = async (task: any) => {
+    setLogModal({ title: `正在执行 ${task.name}...`, body: "⏳ 任务运行中，请稍候..." });
     try {
-      const res = await api(`/api/tasks/${id}/run`, { method: "POST" });
+      const res = await api(`/api/tasks/${task.id}/run`, { method: "POST" });
       setLogModal({ title: `${res.title} (${fmtMs(res.duration_ms)})`, body: res.output || "(无输出)" });
       loadTasks();
-    } catch (err: any) { toast(err.message); }
+    } catch (err: any) {
+      setLogModal({ title: `执行失败 ${task.name}`, body: err.message || "请求异常" });
+      loadTasks();
+    }
+  };
+
+  const viewTaskLatestLog = async (taskName: string) => {
+    setLogModal({ title: `${taskName} — 最近日志`, body: "⏳ 加载中..." });
+    try {
+      const list = await api(`/api/logs?task=${encodeURIComponent(taskName)}&limit=1`);
+      if (list && list.length > 0) {
+        const l = list[0];
+        setLogModal({
+          title: `${l.task_name} (${l.ok ? "成功" : "失败"} · ${fmtMs(l.duration_ms)} · ${l.created_at.slice(0, 19).replace("T", " ")})`,
+          body: `${l.summary}\n\n${l.output || "(无详细输出)"}`,
+        });
+      } else {
+        setLogModal({ title: `${taskName} — 最近日志`, body: "暂无执行记录" });
+      }
+    } catch (err: any) {
+      setLogModal({ title: `${taskName} — 日志加载失败`, body: err.message });
+    }
   };
 
   const saveEnv = async (e: React.FormEvent) => {
@@ -407,7 +428,8 @@ export default function App() {
                       <td><span className={`badge ${t.enabled ? "ok" : "neutral"}`}>{t.enabled ? "已启用" : "已禁用"}</span></td>
                       <td className="mono">{t.last_status ? <><span className={`badge ${t.last_status === "ok" ? "ok" : "fail"}`}>{t.last_status}</span> {fmtMs(t.last_duration_ms)}</> : "-"}</td>
                       <td style={{ display: "flex", gap: 6 }}>
-                        <button className="btn sm primary" onClick={() => runTask(t.id)}><Play size={12} /> 运行</button>
+                        <button className="btn sm primary" onClick={() => runTask(t)}><Play size={12} /> 运行</button>
+                        <button className="btn sm" onClick={() => viewTaskLatestLog(t.name)}><ScrollText size={12} /> 日志</button>
                         <button className="btn sm" onClick={async () => { await api(`/api/tasks/${t.id}/toggle`, { method: "POST", body: JSON.stringify({ enabled: !t.enabled }) }); loadTasks(); }}>{t.enabled ? "禁用" : "启用"}</button>
                         <button className="btn sm icon-only" onClick={() => openTaskForm(t)} title="编辑"><Pencil size={13} /></button>
                         <button className="btn sm icon-only danger" onClick={async () => { if (confirm("确认删除？")) { await api(`/api/tasks/${t.id}`, { method: "DELETE" }); loadTasks(); } }} title="删除"><Trash2 size={13} /></button>
