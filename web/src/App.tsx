@@ -335,6 +335,7 @@ export default function App() {
             </button>
           </form>
         </div>
+        <ProjectFooter />
         {toastMsg && <div className="toast">{toastMsg}</div>}
       </div>
     );
@@ -947,6 +948,7 @@ export default function App() {
             )}
           </>
         )}
+        <ProjectFooter />
       </main>
 
       {/* Modals */}
@@ -1221,6 +1223,16 @@ export default function App() {
 
       {toastMsg && <div className="toast">{toastMsg}</div>}
     </div>
+  );
+}
+
+function ProjectFooter() {
+  return (
+    <footer className="project-footer">
+      <span>© 2026 SamProjects</span>
+      <span aria-hidden="true">·</span>
+      <a href="https://github.com/SamProjects/checkin-hub-rs">checkin-hub-rs</a>
+    </footer>
   );
 }
 

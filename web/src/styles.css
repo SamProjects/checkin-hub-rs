@@ -46,6 +46,8 @@ body {
   min-height: 100vh;
   display: grid;
   place-items: center;
+  grid-template-rows: 1fr auto;
+  gap: 24px;
   padding: 24px;
   background: radial-gradient(circle at 50% 0%, var(--accent-soft), transparent 55%), var(--bg);
 }
@@ -600,4 +602,27 @@ pre.log-pre {
   max-height: min(180px, 24vh);
   overflow: auto;
   padding-inline-start: 24px;
+}
+
+.project-footer {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  width: 100%;
+  padding: 16px 12px;
+  border-top: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.content > .project-footer {
+  margin-top: 32px;
+}
+
+.project-footer a {
+  color: light-dark(#1d4ed8, #93c5fd);
+  text-underline-offset: 3px;
 }
