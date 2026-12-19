@@ -1,5 +1,6 @@
 mod config;
 mod db;
+mod domains;
 mod notify;
 mod plugin_mgr;
 #[cfg(target_os = "linux")]
@@ -227,9 +228,25 @@ async fn run(cli: Cli) -> Result<()> {
                     Ok(())
                 }
                 PluginAction::Add { url, name } => {
-                    let dest =
-                        plugin_mgr::add_plugin_from_url(&plugins_dir, &url, name.as_deref())
-                            .await?;
+                    use std::io::Write;
+
+                    let (filename, source) = plugin_mgr::fetch_plugin(&url, name.as_deref()).await?;
+                    plugin_mgr::script_path(&plugins_dir, &filename)?;
+                    let domains = domains::parse(&source)?;
+                    println!("插件：{filename}");
+                    println!("请求访问的域名：");
+                    if domains.is_empty() {
+                        println!("  无");
+                    }
+                    for domain in domains {
+                        println!("  {domain}");
+                    }
+                    print!("输入 yes 确认安装：");
+                    std::io::stdout().flush()?;
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    anyhow::ensure!(answer.trim() == "yes", "已取消安装");
+                    let dest = plugin_mgr::write_script(&plugins_dir, &filename, &source)?;
                     println!("Installed plugin to {}", dest.display());
                     Ok(())
                 }

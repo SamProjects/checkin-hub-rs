@@ -80,7 +80,8 @@ cron="0 0 * * *"
 """)
     plugins = Path(tmp, "scripts")
     plugins.mkdir()
-    (plugins / "sample.js").write_text("""// @fields ALLOWED,UNUSED
+    (plugins / "sample.js").write_text("""// @domains none
+// @fields ALLOWED,UNUSED
 export async function run(ctx) {
   const demo = ctx.env.ALLOWED;
   if (!demo || ctx.env.UNUSED) return {ok:false,summary:'field mismatch'};

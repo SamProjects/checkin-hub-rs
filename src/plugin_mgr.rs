@@ -190,19 +190,12 @@ pub fn parse_source(path: &Path, fallback_name: String, content: &str) -> Plugin
     }
 }
 
-/// Download a single `.js` plugin from a URL (e.g. GitHub raw URL) into `plugins_dir`.
-pub async fn add_plugin_from_url(
-    plugins_dir: &Path,
-    url: &str,
-    custom_name: Option<&str>,
-) -> Result<PathBuf> {
-    std::fs::create_dir_all(plugins_dir)
-        .with_context(|| format!("failed to create plugins dir: {}", plugins_dir.display()))?;
-
+/// Download a single JavaScript plugin and return its relative filename and source.
+pub async fn fetch_plugin(url: &str, custom_name: Option<&str>) -> Result<(String, String)> {
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()?;
-    let resp = client
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -210,7 +203,16 @@ pub async fn add_plugin_from_url(
     if !resp.status().is_success() {
         return Err(anyhow!("download failed with HTTP {}", resp.status()));
     }
-    let body = resp.text().await?;
+    const MAX_PLUGIN_BYTES: usize = 1024 * 1024;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= MAX_PLUGIN_BYTES - bytes.len(),
+            "插件文件超过 1 MiB"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8(bytes).context("插件文件必须为 UTF-8")?;
 
     let filename = if let Some(name) = custom_name {
         if name.ends_with(".js") {
@@ -227,7 +229,7 @@ pub async fn add_plugin_from_url(
             .ok_or_else(|| anyhow!("could not infer .js filename from URL; pass --name <name>"))?
     };
 
-    write_script(plugins_dir, &filename, &body)
+    Ok((filename, body))
 }
 
 #[test]

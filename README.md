@@ -2,6 +2,12 @@
 
 用 Rust 写的轻量签到调度工具，打算用来替代青龙面板，主要跑在 ARMv7 OpenWrt 软路由和 Linux 服务器上。
 
+## 0.3.1 插件网络权限
+
+每个 JavaScript 入口都要在头部用一行 `// @domains` 声明网络访问范围。无需联网的插件使用 `// @domains none`。多个域名用英文逗号分隔，每个入口最多 64 个。普通域名仅匹配自身，`*.smzdm.com` 匹配任意深度的子域。请求仅支持 HTTP 和 HTTPS，重定向到的域名也必须在声明范围内。
+
+升级后请在面板重新同步已有订阅并审核声明的域名。自行维护的插件需要为入口补上声明。使用 `plugin add` 安装时，终端会列出所有请求访问的域名，输入 `yes` 后才会写入脚本。
+
 ## 0.3.0 数据保护与升级
 
 **升级前务必停止所有旧进程并离线备份完整数据目录、配置和插件。** 首次启动会在数据目录创建随机的 `secrets.key` 文件，使用 AES-256-GCM 迁移数据库中的环境变量值、设置、插件缓存值、运行摘要和正文、登录用户名及 IP。迁移需要额外的磁盘空间，历史日志较多的设备请先检查容量。不要用旧程序打开已迁移的数据库。需要回滚时，请还原升级前备份。
@@ -113,6 +119,7 @@ docker run -d \
 // @title   某网站签到
 // @cron    0 8 * * *
 // @fields  cookie
+// @domains example.com
 
 export async function run(ctx) {
   const res = await ctx.http.get("https://example.com/api/checkin", {

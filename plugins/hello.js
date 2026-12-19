@@ -1,3 +1,4 @@
+// @domains none
 // @name    hello
 // @title   示例插件 (QuickJS)
 // @cron    0 8 * * *
