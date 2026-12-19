@@ -573,3 +573,31 @@ pre.log-pre {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
 }
+
+.security-alert {
+  display: block;
+  margin: 0 0 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: light-dark(#991b1b, #fecaca);
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.plugin-review-path,
+.plugin-review-domains {
+  overflow-wrap: anywhere;
+}
+
+.plugin-review-path {
+  max-height: 4.5em;
+  overflow: auto;
+}
+
+.plugin-review-domains {
+  max-height: min(180px, 24vh);
+  overflow: auto;
+  padding-inline-start: 24px;
+}

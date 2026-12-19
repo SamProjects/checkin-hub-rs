@@ -65,6 +65,13 @@ function normalizePluginUrl(value: unknown): URL | undefined {
   }
 }
 
+type PluginReview = { name: string; domains: string[]; sha256: string };
+type PluginWriteResponse = { ok?: boolean; status?: string; error?: string; review?: PluginReview[] };
+
+function hasSecurityAlert(...parts: unknown[]) {
+  return parts.some(part => typeof part === "string" && part.includes("安全警报"));
+}
+
 export default function App() {
   const [auth, setAuth] = useState<{ initialized: boolean; authenticated: boolean; username: string; version: string } | null>(null);
   const [authUser, setAuthUser] = useState("admin");
@@ -82,6 +89,11 @@ export default function App() {
   const [syncingSubIds, setSyncingSubIds] = useState(new Set<number>());
   const savingSub = useRef(false);
   const [isSavingSub, setIsSavingSub] = useState(false);
+  const [isSavingScript, setIsSavingScript] = useState(false);
+  const savingScript = useRef(false);
+  const [pluginReview, setPluginReview] = useState<{ files: PluginReview[]; index: number } | null>(null);
+  const reviewDecision = useRef<((approved: boolean) => void) | null>(null);
+  const reviewQueue = useRef(Promise.resolve());
   const [envs, setEnvs] = useState<any[]>([]);
   const [scripts, setScripts] = useState<any[]>([]);
   const [activeScript, setActiveScript] = useState<{ name: string; content: string }>({ name: "", content: "" });
@@ -149,6 +161,44 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [tasks, tab, auth?.authenticated]);
 
+  const finishPluginReview = (approved: boolean) => {
+    const decide = reviewDecision.current;
+    reviewDecision.current = null;
+    setPluginReview(null);
+    decide?.(approved);
+  };
+
+  const postWithPluginReview = async (
+    path: string, payload: Record<string, unknown> = {},
+  ): Promise<PluginWriteResponse | null> => {
+    const token = sessionStorage.getItem(TOKEN_KEY);
+    let body = payload;
+    for (;;) {
+      if (sessionStorage.getItem(TOKEN_KEY) !== token) return null;
+      const response = await api<PluginWriteResponse>(path, {
+        method: "POST", body: JSON.stringify(body),
+      });
+      if (response.review === undefined) return response;
+      const files = response.review;
+      if (response.ok !== false || !Array.isArray(files) || files.length === 0 ||
+          !files.every(file => file && typeof file.name === "string" &&
+            Array.isArray(file.domains) && file.domains.every(domain => typeof domain === "string") &&
+            typeof file.sha256 === "string" && /^[0-9a-f]{64}$/i.test(file.sha256))) {
+        throw new Error("服务器返回的插件授权清单无效");
+      }
+      const decision = reviewQueue.current.then(() => {
+        if (sessionStorage.getItem(TOKEN_KEY) !== token) return false;
+        return new Promise<boolean>(resolve => {
+          reviewDecision.current = resolve;
+          setPluginReview({ files, index: 0 });
+        });
+      });
+      reviewQueue.current = decision.then(() => undefined);
+      if (!(await decision)) return null;
+      body = { ...payload, approvals: files.map(file => file.sha256) };
+    }
+  };
+
   const loadSubs = async () => setSubs(await api("/api/subscriptions"));
   const syncSubscription = async (id: number, message = "正在同步...") => {
     const pending = pendingSubSyncs.current;
@@ -158,11 +208,9 @@ export default function App() {
     toast(message);
     let result: string;
     try {
-      const response = await api<{ ok?: boolean; status?: string; error?: string }>(
-        `/api/subscriptions/${id}/sync`, { method: "POST" },
-      );
-      result = response.ok === true
-        ? response.status || "同步完成"
+      const response = await postWithPluginReview(`/api/subscriptions/${id}/sync`);
+      result = !response ? "已取消插件授权，未同步脚本"
+        : response.ok === true ? response.status || "同步完成"
         : `同步失败：${response.error || response.status || "服务器未确认同步成功"}`;
     } catch (error) {
       result = `同步失败：${error instanceof Error ? error.message : "请求异常"}`;
@@ -179,6 +227,31 @@ export default function App() {
   };
   const loadEnvs = async () => setEnvs(await api("/api/envs"));
   const loadScripts = async () => setScripts(await api("/api/scripts"));
+  const saveScript = async () => {
+    if (savingScript.current) return;
+    savingScript.current = true;
+    setIsSavingScript(true);
+    try {
+      const response = await postWithPluginReview("/api/scripts", activeScript);
+      if (!response) {
+        toast("已取消插件授权，未保存脚本");
+      } else if (response.ok === true) {
+        try {
+          await loadScripts();
+          toast("脚本已保存");
+        } catch {
+          toast("脚本已保存，无法刷新脚本列表");
+        }
+      } else {
+        toast(response.error || response.status || "保存脚本失败");
+      }
+    } catch (error) {
+      toast(error instanceof Error ? error.message : "保存脚本失败");
+    } finally {
+      savingScript.current = false;
+      setIsSavingScript(false);
+    }
+  };
   const loadLogs = async () => setLogs(await api("/api/logs?limit=100"));
   const loadLoginLogs = async () => setLoginLogs(await api("/api/auth/logs"));
 
@@ -650,7 +723,7 @@ export default function App() {
           <>
             <div className="page-header">
               <div><h1>脚本管理</h1><div className="page-sub">在线编辑 plugins/ 下的 QuickJS 插件，保存后热生效</div></div>
-              <button className="btn primary" onClick={() => setActiveScript({ name: "", content: `// @name    demo\n// @title   自定义签到\n// @cron    0 8 * * *\n\nexport async function run(ctx) {\n  return { ok: true, summary: "签到成功" };\n}\n` })}><Plus size={15} /> 新建脚本</button>
+              <button className="btn primary" onClick={() => setActiveScript({ name: "", content: `// @name    demo\n// @title   自定义签到\n// @domains none\n// @cron    0 8 * * *\n\nexport async function run(ctx) {\n  return { ok: true, summary: "签到成功" };\n}\n` })}><Plus size={15} /> 新建脚本</button>
             </div>
             <div className="split-pane">
               <div className="card">
@@ -665,7 +738,7 @@ export default function App() {
                 <div className="card-header">
                   <input type="text" placeholder="插件名 (如 smzdm)" value={activeScript.name} onChange={e => setActiveScript(s => ({ ...s, name: e.target.value }))} style={{ maxWidth: 260 }} className="mono" />
                   <div className="toolbar">
-                    <button className="btn sm primary" onClick={async () => { await api("/api/scripts", { method: "POST", body: JSON.stringify(activeScript) }); toast("脚本已保存"); loadScripts(); }}><Save size={13} /> 保存</button>
+                    <button className="btn sm primary" disabled={isSavingScript} onClick={saveScript}><Save size={13} /> {isSavingScript ? "保存中…" : "保存"}</button>
                     <button className="btn sm danger" onClick={async () => { if (activeScript.name && confirm("确认删除？")) { await api(`/api/scripts/${encodeURIComponent(activeScript.name)}`, { method: "DELETE" }); setActiveScript({ name: "", content: "" }); loadScripts(); } }}><Trash2 size={13} /> 删除</button>
                   </div>
                 </div>
@@ -692,7 +765,7 @@ export default function App() {
                       <td><strong>{l.task_name}</strong></td>
                       <td><span className={`badge ${l.ok ? "ok" : "fail"}`}>{l.ok ? "成功" : "失败"}</span></td>
                       <td className="mono">{fmtMs(l.duration_ms)}</td>
-                      <td>{l.summary}</td>
+                      <td>{hasSecurityAlert(l.summary, l.output) && <strong className="security-alert">安全警报</strong>}{l.summary}</td>
                       <td><button className="btn sm" onClick={() => setLogModal({ title: l.task_name, body: `${l.summary}\n\n${l.output}` })}>详情</button></td>
                     </tr>
                   )) : <tr><td colSpan={6} style={{ color: "var(--muted)", textAlign: "center" }}>暂无日志</td></tr>}
@@ -1087,7 +1160,36 @@ export default function App() {
         </form>
       </Modal>
 
+      {pluginReview && (() => {
+        const { files, index } = pluginReview;
+        const file = files[index];
+        const last = index === files.length - 1;
+        return (
+          <Modal open title={`审阅插件联网权限（${index + 1}/${files.length}）`} onClose={() => finishPluginReview(false)}>
+            <p className="plugin-review-path"><strong>插件文件</strong> <bdi className="mono">{file.name}</bdi></p>
+            {file.domains.length ? (
+              <>
+                <p>允许访问的域名</p>
+                <ul className="plugin-review-domains">
+                  {file.domains.map((domain, i) => <li key={i}><bdi className="mono">{domain}</bdi></li>)}
+                </ul>
+              </>
+            ) : <p>无授权域名，此插件禁止联网。</p>}
+            <p><code>*.example.com</code> 匹配所有层级的子域名，例如 <code>api.example.com</code>，不包含 <code>example.com</code>。</p>
+            <p className="security-alert">插件可以向授权域名发送其能访问的数据，包括登录凭据。请先确认插件来源和域名归属。拒绝或关闭会取消整批授权。</p>
+            <div className="modal-foot">
+              <button type="button" className="btn danger" onClick={() => finishPluginReview(false)}>拒绝整批</button>
+              <button type="button" className="btn primary" onClick={() => {
+                if (last) finishPluginReview(true);
+                else setPluginReview({ files, index: index + 1 });
+              }}>{last ? "同意并继续操作" : "同意并审阅下一个"}</button>
+            </div>
+          </Modal>
+        );
+      })()}
+
       <Modal open={!!logModal} title={logModal?.title || "执行日志"} onClose={() => setLogModal(null)}>
+        {hasSecurityAlert(logModal?.title, logModal?.body) && <p className="security-alert" role="alert">安全警报</p>}
         <pre className="log-pre">{logModal?.body}</pre>
       </Modal>
 
