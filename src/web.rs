@@ -1116,17 +1116,125 @@ async fn download_github_script(
     verified_github_script(data, &entry.sha)
 }
 
+#[derive(Default, Deserialize)]
+struct ScriptApprovals {
+    #[serde(default)]
+    approvals: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ScriptReview {
+    name: String,
+    domains: Vec<String>,
+    sha256: String,
+}
+
+impl ScriptReview {
+    fn new(name: String, content: &str) -> anyhow::Result<Self> {
+        let domains =
+            crate::domains::parse(content).map_err(|err| anyhow::anyhow!("{name}: {err}"))?;
+        let mut hash = Sha256::new();
+        hash.update((name.len() as u64).to_be_bytes());
+        hash.update(name.as_bytes());
+        hash.update(content.as_bytes());
+        let sha256 = hex::encode(hash.finalize());
+        Ok(Self {
+            name,
+            domains,
+            sha256,
+        })
+    }
+}
+
+fn pending_script_review<'a>(
+    reviews: impl IntoIterator<Item = &'a ScriptReview>,
+    approvals: &[String],
+) -> Option<Response> {
+    let reviews: Vec<_> = reviews.into_iter().collect();
+    let expected: std::collections::HashSet<_> = reviews
+        .iter()
+        .map(|review| review.sha256.as_str())
+        .collect();
+    let provided: std::collections::HashSet<_> = approvals.iter().map(String::as_str).collect();
+    (provided != expected).then(|| Json(json!({"ok": false, "review": reviews})).into_response())
+}
+
+#[derive(Default)]
+struct SubscriptionTask {
+    title: Option<String>,
+    plugin: Option<String>,
+    cron: Option<String>,
+    jitter_secs: Option<i64>,
+}
+
+struct SubscriptionScript {
+    review: ScriptReview,
+    content: String,
+    task: Option<SubscriptionTask>,
+}
+
+#[derive(Default)]
+struct SubscriptionScripts {
+    scripts: Vec<SubscriptionScript>,
+    total_bytes: usize,
+}
+
+impl SubscriptionScripts {
+    fn add(
+        &mut self,
+        name: String,
+        content: String,
+        task: Option<SubscriptionTask>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.scripts.len() < 512 && content.len() <= 8 * 1024 * 1024 - self.total_bytes,
+            "订阅脚本超过审阅大小限制"
+        );
+        anyhow::ensure!(
+            !self.scripts.iter().any(|script| script.review.name == name),
+            "订阅包含重复脚本 {name}"
+        );
+        let review = ScriptReview::new(name, &content)?;
+        self.total_bytes += content.len();
+        self.scripts.push(SubscriptionScript {
+            review,
+            content,
+            task,
+        });
+        Ok(())
+    }
+}
+
 async fn sync_sub(
     State(st): State<WebState>,
     headers: HeaderMap,
     Path(id): Path<i64>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
     }
     if st.config.global.lock_plugins || st.config.global.plugin_env.is_some() {
-        return (StatusCode::FORBIDDEN, Json(json!({"error":"本机已锁定插件，请由部署管理员维护脚本"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"本机已锁定插件，请由部署管理员维护脚本"})),
+        )
+            .into_response();
     }
+    let approvals = if body.is_empty() {
+        ScriptApprovals::default()
+    } else {
+        match serde_json::from_slice::<ScriptApprovals>(&body) {
+            Ok(approvals) => approvals,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "无效的审批 JSON"})),
+                )
+                    .into_response()
+            }
+        }
+    };
     let _sync_guard = SUBSCRIPTION_SYNC_LOCK.lock().await;
     let subs = st.db.list_subscriptions().unwrap_or_default();
     let Some(sub) = subs.into_iter().find(|s| s.id == id) else {
@@ -1137,22 +1245,23 @@ async fn sync_sub(
             .into_response();
     };
 
-    // 1. GitHub repository URL -> fetch all .js files under plugins/ (or root) and create staggered subtasks
-    if let Some((owner, repo)) = parse_github_repo(&sub.url) {
-        let client = reqwest::Client::builder()
-            .user_agent("checkin-hub-rs")
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .unwrap();
-        let api = format!("https://api.github.com/repos/{owner}/{repo}");
-        let mut revision = None;
-        let snapshot = async {
+    let mut batch = SubscriptionScripts::default();
+    let mut revision = None;
+    let fetch_result = async {
+        if let Some((owner, repo)) = parse_github_repo(&sub.url) {
+            let client = reqwest::Client::builder()
+                .user_agent("checkin-hub-rs")
+                .timeout(std::time::Duration::from_secs(30))
+                .build()?;
+            let api = format!("https://api.github.com/repos/{owner}/{repo}");
             let data = github_response_bytes(
-                client.get(format!("{api}/commits/HEAD"))
+                client
+                    .get(format!("{api}/commits/HEAD"))
                     .header(header::CACHE_CONTROL, "no-cache")
                     .header(header::ACCEPT, "application/vnd.github+json"),
                 1024 * 1024,
-            ).await?;
+            )
+            .await?;
             let head: GitHubCommit = serde_json::from_slice(&data)?;
             anyhow::ensure!(is_github_sha(&head.sha), "无效的 GitHub 提交 SHA");
             revision = Some(head.sha[..12].to_owned());
@@ -1161,202 +1270,135 @@ async fn sync_sub(
             let data = github_response_bytes(
                 client.get(format!("{api}/git/trees/{tree_sha}?recursive=1")),
                 MAX_GITHUB_TREE_BYTES,
-            ).await?;
+            )
+            .await?;
             let tree: GitHubTree = serde_json::from_slice(&data)?;
             anyhow::ensure!(tree.sha == tree_sha, "GitHub 文件树 SHA 与提交不符");
             let raw_root = reqwest::Url::parse(&format!(
-                "https://raw.githubusercontent.com/{owner}/{repo}/{}", head.sha
+                "https://raw.githubusercontent.com/{owner}/{repo}/{}",
+                head.sha
             ))?;
-            Ok::<_, anyhow::Error>((raw_root, tree.scripts(&sub.selected_plugins)?))
-        }.await;
-        let commit = revision.as_deref().unwrap_or("未知提交");
-        let (raw_root, scripts) = match snapshot {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                let status = format!("仓库同步失败 [{commit}]: {err}");
-                let _ = st.db.update_subscription_sync(id, &status);
-                return (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": status }))).into_response();
+            let scripts = tree.scripts(&sub.selected_plugins)?;
+            let gh_proxy = get_gh_proxy_prefix(&st.db);
+            for entry in scripts {
+                let content = download_github_script(&client, &api, &raw_root, &gh_proxy, &entry)
+                    .await
+                    .map_err(|err| anyhow::anyhow!("{}: {err}", entry.path))?;
+                let local_rel = entry.path.strip_prefix("plugins/").unwrap_or(&entry.path);
+                let name = format!("{repo}/{local_rel}");
+                let task = (content.contains("export async function run")
+                    || content.contains("export function run"))
+                .then(SubscriptionTask::default);
+                batch.add(name, content, task)?;
             }
-        };
-        let total_files = scripts.len();
-        let mut downloaded = 0usize;
-        let mut failed = 0usize;
-        let mut created_tasks = 0usize;
-        let gh_proxy = get_gh_proxy_prefix(&st.db);
-        for entry in scripts {
-            let content = match download_github_script(&client, &api, &raw_root, &gh_proxy, &entry).await {
-                Ok(content) => content,
-                Err(err) => {
-                    tracing::warn!(path = %entry.path, %err, "仓库脚本下载失败");
-                    failed += 1;
-                    continue;
-                }
-            };
-            let rel_path = entry.path;
-            let local_rel = rel_path.strip_prefix("plugins/").unwrap_or(&rel_path);
-            if let Ok(dest) = plugin_mgr::write_script(
-                &st.config.global.plugins_dir, &format!("{repo}/{local_rel}"), &content
-            ) {
-                downloaded += 1;
-                // Any .js file exporting `run` becomes a scheduled subtask; helper modules are downloaded only
-                if sub.auto_add_cron
-                    && (content.contains("export async function run")
-                        || content.contains("export function run"))
-                {
-                    let stem = local_rel.trim_end_matches(".js");
-                    let plugin_name = format!("{repo}/{stem}");
-                    let meta = plugin_mgr::parse_meta(&dest, plugin_name.clone());
-                    let base_cron = meta.cron.unwrap_or_else(|| "0 8 * * *".to_string());
-                    let batch_idx = (created_tasks as i64) / sub.batch_size.max(1);
-                    let staggered = stagger_cron(&base_cron, batch_idx * sub.stagger_mins);
-                    let _ = st.db.upsert_task(
-                        None,
-                        &meta.title,
-                        true,
-                        "js",
-                        Some(&plugin_name),
-                        None,
-                        &[],
-                        &staggered,
-                        180,
-                        "s",
-                        60,
-                        &sub.name,
-                        Some(&sub.name),
-                    );
-                    created_tasks += 1;
-                }
-            } else {
-                failed += 1;
+        } else if sub.url.ends_with(".json") {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()?;
+            let data = github_response_bytes(client.get(&sub.url), 1024 * 1024).await?;
+            for item in serde_json::from_slice::<Vec<ManifestTaskEntry>>(&data)? {
+                let requested_name = item.plugin.as_deref().unwrap_or(&item.name);
+                let (name, content) =
+                    plugin_mgr::fetch_plugin(&item.url, Some(requested_name)).await?;
+                let task = SubscriptionTask {
+                    title: Some(item.name),
+                    plugin: item.plugin,
+                    cron: item.cron,
+                    jitter_secs: item.jitter_secs,
+                };
+                batch.add(name, content, Some(task))?;
             }
-        }
-        let status = if failed > 0 {
-            format!("仓库同步失败 [{commit}]: {downloaded}/{total_files} 个脚本 (失败 {failed})，创建/更新 {created_tasks} 个子任务")
         } else {
-            format!("仓库同步成功 [{commit}]: {downloaded}/{total_files} 个脚本，创建/更新 {created_tasks} 个子任务")
-        };
-        let _ = st.db.update_subscription_sync(id, &status);
-        return Json(json!({ "ok": failed == 0, "status": status })).into_response();
-    }
-
-    // If URL ends with .json, treat as a multi-task subscription manifest with batch staggering
-    if sub.url.ends_with(".json") {
-        let client = reqwest::Client::new();
-        match client.get(&sub.url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                match resp.json::<Vec<ManifestTaskEntry>>().await {
-                    Ok(entries) => {
-                        let mut synced = 0usize;
-                        for (idx, item) in entries.into_iter().enumerate() {
-                            let plugin_name = item.plugin.unwrap_or_else(|| item.name.clone());
-                            if let Ok(path) = plugin_mgr::add_plugin_from_url(
-                                &st.config.global.plugins_dir,
-                                &item.url,
-                                Some(&plugin_name),
-                            )
-                            .await
-                            {
-                                synced += 1;
-                                if sub.auto_add_cron {
-                                    let meta = plugin_mgr::parse_meta(&path, plugin_name.clone());
-                                    let base_cron = item
-                                        .cron
-                                        .or(meta.cron)
-                                        .unwrap_or_else(|| "0 8 * * *".to_string());
-                                    let batch_idx = (idx as i64) / sub.batch_size.max(1);
-                                    let staggered =
-                                        stagger_cron(&base_cron, batch_idx * sub.stagger_mins);
-                                    let _ = st.db.upsert_task(
-                                        None,
-                                        &item.name,
-                                        true,
-                                        "js",
-                                        Some(&plugin_name),
-                                        None,
-                                        &[],
-                                        &staggered,
-                                        item.jitter_secs.unwrap_or(180),
-                                        "s",
-                                        60,
-                                        &sub.name,
-                                        Some(&sub.name),
-                                    );
-                                }
-                            }
-                        }
-                        let status = format!("多任务同步成功 ({synced} 个脚本，已分批错峰)");
-                        let _ = st.db.update_subscription_sync(id, &status);
-                        return Json(json!({ "ok": true, "status": status })).into_response();
-                    }
-                    Err(err) => {
-                        let status = format!("清单 JSON 解析失败: {err}");
-                        let _ = st.db.update_subscription_sync(id, &status);
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            Json(json!({ "ok": false, "error": status })),
-                        )
-                            .into_response();
-                    }
-                }
-            }
-            Ok(resp) => {
-                let status = format!("拉取失败: HTTP {}", resp.status());
-                let _ = st.db.update_subscription_sync(id, &status);
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "ok": false, "error": status })),
-                )
-                    .into_response();
-            }
-            Err(err) => {
-                let status = format!("拉取异常: {err}");
-                let _ = st.db.update_subscription_sync(id, &status);
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "ok": false, "error": status })),
-                )
-                    .into_response();
-            }
+            let (name, content) = plugin_mgr::fetch_plugin(&sub.url, Some(&sub.name)).await?;
+            let task = SubscriptionTask {
+                plugin: Some(sub.name.clone()),
+                ..Default::default()
+            };
+            batch.add(name, content, Some(task))?;
         }
+        anyhow::ensure!(!batch.scripts.is_empty(), "订阅中没有匹配的脚本");
+        for script in &batch.scripts {
+            plugin_mgr::script_path(&st.config.global.plugins_dir, &script.review.name)?;
+        }
+        Ok::<_, anyhow::Error>(())
     }
-
-    match plugin_mgr::add_plugin_from_url(&st.config.global.plugins_dir, &sub.url, Some(&sub.name))
-        .await
-    {
-        Ok(path) => {
-            if sub.auto_add_cron {
-                let meta = plugin_mgr::parse_meta(&path, sub.name.clone());
-                let cron = meta.cron.unwrap_or_else(|| "0 8 * * *".to_string());
-                let _ = st.db.upsert_task(
+    .await;
+    let revision = revision.map(|sha| format!(" [{sha}]")).unwrap_or_default();
+    if let Err(err) = fetch_result {
+        let status = format!("同步失败{revision}: {err}");
+        let _ = st.db.update_subscription_sync(id, &status);
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": status })),
+        )
+            .into_response();
+    }
+    if let Some(response) = pending_script_review(
+        batch.scripts.iter().map(|script| &script.review),
+        &approvals.approvals,
+    ) {
+        return response;
+    }
+    let total = batch.scripts.len();
+    let mut installed = 0;
+    let mut tasks = 0;
+    let mut failures = 0;
+    for script in batch.scripts {
+        let path = match plugin_mgr::write_script(
+            &st.config.global.plugins_dir,
+            &script.review.name,
+            &script.content,
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                tracing::warn!(path = %script.review.name, %err, "订阅脚本写入失败");
+                failures += 1;
+                continue;
+            }
+        };
+        installed += 1;
+        if let Some(task) = script.task.filter(|_| sub.auto_add_cron) {
+            let plugin = task
+                .plugin
+                .unwrap_or_else(|| script.review.name.trim_end_matches(".js").to_owned());
+            let meta = plugin_mgr::parse_meta(&path, plugin.clone());
+            let cron = task
+                .cron
+                .or(meta.cron)
+                .unwrap_or_else(|| "0 8 * * *".to_owned());
+            let batch_idx = tasks as i64 / sub.batch_size.max(1);
+            let cron = stagger_cron(&cron, batch_idx * sub.stagger_mins);
+            let title = task.title.as_deref().unwrap_or(&meta.title);
+            if st
+                .db
+                .upsert_task(
                     None,
-                    &meta.title,
+                    title,
                     true,
                     "js",
-                    Some(&sub.name),
+                    Some(&plugin),
                     None,
                     &[],
                     &cron,
-                    180,
+                    task.jitter_secs.unwrap_or(180),
                     "s",
                     60,
                     &sub.name,
                     Some(&sub.name),
-                );
+                )
+                .is_ok()
+            {
+                tasks += 1;
+            } else {
+                failures += 1;
             }
-            let status = format!("同步成功 -> {}", path.display());
-            let _ = st.db.update_subscription_sync(id, &status);
-            Json(json!({ "ok": true, "status": status })).into_response()
-        }
-        Err(err) => {
-            let status = format!("同步失败: {err}");
-            let _ = st.db.update_subscription_sync(id, &status);
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "ok": false, "error": status })),
-            )
-                .into_response()
         }
     }
+    let result = if failures == 0 { "成功" } else { "失败" };
+    let status =
+        format!("同步{result}{revision}: {installed}/{total} 个脚本，创建/更新 {tasks} 个子任务");
+    let _ = st.db.update_subscription_sync(id, &status);
+    Json(json!({ "ok": failures == 0, "status": status })).into_response()
 }
 
 #[derive(Serialize)]
@@ -1429,6 +1471,8 @@ async fn read_script(
 struct SaveScriptPayload {
     name: String,
     content: String,
+    #[serde(default)]
+    approvals: Vec<String>,
 }
 
 async fn save_script(
@@ -1440,11 +1484,32 @@ async fn save_script(
         return e.into_response();
     }
     if st.config.global.lock_plugins || st.config.global.plugin_env.is_some() {
-        return (StatusCode::FORBIDDEN, Json(json!({"error":"本机已锁定插件，请由部署管理员维护脚本"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"本机已锁定插件，请由部署管理员维护脚本"})),
+        )
+            .into_response();
     }
     let Some(filename) = sanitize_script_name(&body.name) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "非法文件名" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "非法文件名" })),
+        )
+            .into_response();
     };
+    let review = match ScriptReview::new(filename.clone(), &body.content) {
+        Ok(review) => review,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": err.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    if let Some(response) = pending_script_review([&review], &body.approvals) {
+        return response;
+    }
     match plugin_mgr::write_script(&st.config.global.plugins_dir, &filename, &body.content) {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         Err(err) => (
@@ -1657,6 +1722,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn approval_requires_every_exact_script_path_and_content() {
+        let first = ScriptReview::new("first.js".into(), "// @domains none\n").unwrap();
+        let second = ScriptReview::new("second.js".into(), "// @domains none\n").unwrap();
+        let changed = ScriptReview::new("first.js".into(), "// @domains none\n// changed").unwrap();
+        let approvals = [first.sha256.clone(), second.sha256.clone()];
+        assert_ne!(first.sha256, second.sha256);
+        assert!(pending_script_review([&first, &second], &approvals).is_none());
+        assert!(pending_script_review([&first, &second], &approvals[..1]).is_some());
+        assert!(pending_script_review([&changed, &second], &approvals).is_some());
+        assert!(ScriptReview::new("first.js".into(), "// undeclared").is_err());
+    }
+
+    #[test]
     fn github_script_verification_uses_original_bytes() {
         let sha = "ce013625030ba8dba906f756967f9e9ca394464a";
         assert_eq!(verified_github_script(b"hello\n".to_vec(), sha).unwrap(), "hello\n");
@@ -1743,6 +1821,7 @@ mod tests {
         assert_eq!(setup_code(&db, &dir).unwrap().unwrap(), code);
         let mut cfg: AppConfig = toml::from_str("").unwrap();
         cfg.global.data_dir = dir.clone();
+        cfg.global.plugins_dir = dir.join("plugins");
         let state = WebState {
             db: db.clone(), store: KvStore::open(&dir).unwrap(),
             config: Arc::new(cfg), setup_code: Some(code.clone()),
@@ -1760,6 +1839,28 @@ mod tests {
         let token = issue_token(&db, "admin");
         headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
         assert!(verify_auth(&db, &headers).is_ok());
+        let content = "// @domains none\nexport function run() {}";
+        let save = |approvals| Json(SaveScriptPayload {
+            name: "reviewed.js".to_owned(),
+            content: content.to_owned(),
+            approvals,
+        });
+        let review = save_script(State(state.clone()), headers.clone(), save(vec![]))
+            .await
+            .into_response();
+        assert_eq!(review.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(review.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["review"][0]["name"], "reviewed.js");
+        let path = state.config.global.plugins_dir.join("reviewed.js");
+        assert!(!path.exists());
+        let approval = body["review"][0]["sha256"].as_str().unwrap().to_owned();
+        let saved = save_script(State(state.clone()), headers.clone(), save(vec![approval]))
+            .await
+            .into_response();
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), content);
         let changed = auth_change_password(State(state), headers.clone(), payload(None)).await.into_response();
         assert!(changed.status().is_success());
         assert!(verify_auth(&db, &headers).is_err());
