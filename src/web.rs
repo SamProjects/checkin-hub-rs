@@ -1009,6 +1009,113 @@ fn parse_github_repo(url: &str) -> Option<(String, String)> {
     None
 }
 
+const MAX_GITHUB_SCRIPT_BYTES: usize = 1024 * 1024;
+const MAX_GITHUB_TREE_BYTES: usize = 8 * 1024 * 1024;
+static SUBSCRIPTION_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Deserialize)]
+struct GitHubCommit {
+    sha: String,
+    commit: GitHubCommitDetails,
+}
+
+#[derive(Deserialize)]
+struct GitHubCommitDetails {
+    tree: GitHubTreeRef,
+}
+
+#[derive(Deserialize)]
+struct GitHubTreeRef {
+    sha: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubTree {
+    sha: String,
+    truncated: bool,
+    tree: Vec<GitHubTreeEntry>,
+}
+
+#[derive(Deserialize)]
+struct GitHubTreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    sha: String,
+}
+
+impl GitHubTree {
+    fn scripts(self, selected: &[String]) -> anyhow::Result<Vec<GitHubTreeEntry>> {
+        anyhow::ensure!(!self.truncated, "GitHub 仓库文件列表已截断");
+        let mut scripts: Vec<_> = self.tree.into_iter()
+            .filter(|entry| entry.kind == "blob" && entry.path.ends_with(".js"))
+            .collect();
+        if scripts.iter().any(|entry| entry.path.starts_with("plugins/")) {
+            scripts.retain(|entry| entry.path.starts_with("plugins/"));
+        }
+        if !selected.is_empty() {
+            scripts.retain(|entry| {
+                let path = entry.path.strip_prefix("plugins/").unwrap_or(&entry.path);
+                path.split_once('/').is_some_and(|(folder, _)| selected.iter().any(|name| name == folder))
+            });
+        }
+        anyhow::ensure!(!scripts.is_empty(), "仓库中没有匹配的脚本");
+        Ok(scripts)
+    }
+}
+
+async fn github_response_bytes(
+    request: reqwest::RequestBuilder,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut response = request.send().await?.error_for_status()?;
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(chunk.len() <= limit - data.len(), "GitHub 响应超过 {limit} 字节");
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+fn is_github_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn verified_github_script(bytes: Vec<u8>, sha: &str) -> anyhow::Result<String> {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    hash.update(format!("blob {}\0", bytes.len()).as_bytes());
+    hash.update(&bytes);
+    anyhow::ensure!(hex::encode(hash.finish().as_ref()) == sha, "脚本内容与 Git blob SHA 不符");
+    Ok(String::from_utf8(bytes)?)
+}
+
+async fn download_github_script(
+    client: &reqwest::Client,
+    api: &str,
+    raw_root: &reqwest::Url,
+    proxy: &str,
+    entry: &GitHubTreeEntry,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(is_github_sha(&entry.sha), "无效的 Git blob SHA");
+    let mut url = raw_root.clone();
+    url.path_segments_mut().expect("GitHub HTTPS URL")
+        .extend(entry.path.split('/'));
+    let raw = github_response_bytes(
+        client.get(apply_gh_proxy(proxy, url.as_str())), MAX_GITHUB_SCRIPT_BYTES,
+    ).await.and_then(|data| verified_github_script(data, &entry.sha));
+    if let Ok(content) = raw {
+        return Ok(content);
+    }
+    let blob_url = format!("{api}/git/blobs/{}", entry.sha);
+    let data = github_response_bytes(
+        client.get(blob_url)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .header(header::ACCEPT, "application/vnd.github.raw+json"),
+        MAX_GITHUB_SCRIPT_BYTES,
+    ).await?;
+    verified_github_script(data, &entry.sha)
+}
+
 async fn sync_sub(
     State(st): State<WebState>,
     headers: HeaderMap,
@@ -1020,6 +1127,7 @@ async fn sync_sub(
     if st.config.global.lock_plugins || st.config.global.plugin_env.is_some() {
         return (StatusCode::FORBIDDEN, Json(json!({"error":"本机已锁定插件，请由部署管理员维护脚本"}))).into_response();
     }
+    let _sync_guard = SUBSCRIPTION_SYNC_LOCK.lock().await;
     let subs = st.db.list_subscriptions().unwrap_or_default();
     let Some(sub) = subs.into_iter().find(|s| s.id == id) else {
         return (
@@ -1036,132 +1144,99 @@ async fn sync_sub(
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap();
-        let tree_url = format!("https://api.github.com/repos/{owner}/{repo}/git/trees/HEAD?recursive=1");
-        match client.get(&tree_url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(v) = resp.json::<serde_json::Value>().await {
-                    let paths: Vec<String> = v["tree"]
-                        .as_array()
-                        .map(|arr| {
-                            arr.iter()
-                                .filter(|item| item["type"].as_str() == Some("blob"))
-                                .filter_map(|item| item["path"].as_str().map(|s| s.to_string()))
-                                .filter(|p| p.ends_with(".js"))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-
-                    let has_plugins_dir = paths.iter().any(|p| p.starts_with("plugins/"));
-                    let mut target_paths: Vec<String> = if has_plugins_dir {
-                        paths.into_iter().filter(|p| p.starts_with("plugins/")).collect()
-                    } else {
-                        paths
-                    };
-
-                    if !sub.selected_plugins.is_empty() {
-                        target_paths.retain(|p| {
-                            let rel = p.strip_prefix("plugins/").unwrap_or(p);
-                            if let Some((folder, _)) = rel.split_once('/') {
-                                sub.selected_plugins.iter().any(|sel| sel == folder)
-                            } else {
-                                false
-                            }
-                        });
-                    }
-
-                    let total_files = target_paths.len();
-                    let mut downloaded = 0usize;
-                    let mut failed = 0usize;
-                    let mut created_tasks = 0usize;
-                    let gh_proxy = get_gh_proxy_prefix(&st.db);
-                    for rel_path in target_paths {
-                        let raw_base = format!("https://raw.githubusercontent.com/{owner}/{repo}/HEAD/{rel_path}");
-                        let raw_url = apply_gh_proxy(&gh_proxy, &raw_base);
-                        let mut fetched_content: Option<String> = None;
-
-                        if let Ok(r) = client.get(&raw_url).send().await {
-                            if r.status().is_success() {
-                                fetched_content = r.text().await.ok();
-                            }
-                        }
-
-                        // Fallback to api.github.com raw endpoint (same host as tree API, more reliable on OpenWrt/CN networks)
-                        if fetched_content.is_none() {
-                            let api_raw_url = format!("https://api.github.com/repos/{owner}/{repo}/contents/{rel_path}");
-                            if let Ok(r) = client
-                                .get(&api_raw_url)
-                                .header("Accept", "application/vnd.github.raw+json")
-                                .send()
-                                .await
-                            {
-                                if r.status().is_success() {
-                                    fetched_content = r.text().await.ok();
-                                }
-                            }
-                        }
-
-                        let Some(content) = fetched_content else {
-                            failed += 1;
-                            continue;
-                        };
-
-                        let local_rel = rel_path.strip_prefix("plugins/").unwrap_or(&rel_path);
-                        if let Ok(dest) = plugin_mgr::write_script(
-                            &st.config.global.plugins_dir, &format!("{repo}/{local_rel}"), &content
-                        ) {
-                            downloaded += 1;
-                            // Any .js file exporting `run` becomes a scheduled subtask; helper modules are downloaded only
-                            if sub.auto_add_cron
-                                && (content.contains("export async function run")
-                                    || content.contains("export function run"))
-                            {
-                                let stem = local_rel.trim_end_matches(".js");
-                                let plugin_name = format!("{repo}/{stem}");
-                                let meta = plugin_mgr::parse_meta(&dest, plugin_name.clone());
-                                let base_cron = meta.cron.unwrap_or_else(|| "0 8 * * *".to_string());
-                                let batch_idx = (created_tasks as i64) / sub.batch_size.max(1);
-                                let staggered = stagger_cron(&base_cron, batch_idx * sub.stagger_mins);
-                                let _ = st.db.upsert_task(
-                                    None,
-                                    &meta.title,
-                                    true,
-                                    "js",
-                                    Some(&plugin_name),
-                                    None,
-                                    &[],
-                                    &staggered,
-                                    180,
-                                    "s",
-                                    60,
-                                    &sub.name,
-                                    Some(&sub.name),
-                                );
-                                created_tasks += 1;
-                            }
-                        } else {
-                            failed += 1;
-                        }
-                    }
-                    let status = if failed > 0 {
-                        format!("仓库同步完成: {downloaded}/{total_files} 个脚本 (失败 {failed})，创建/更新 {created_tasks} 个子任务")
-                    } else {
-                        format!("仓库同步成功: {downloaded}/{total_files} 个脚本，创建/更新 {created_tasks} 个子任务")
-                    };
-                    let _ = st.db.update_subscription_sync(id, &status);
-                    return Json(json!({ "ok": failed == 0, "status": status })).into_response();
-                }
-            }
-            Ok(resp) => {
-                let status = format!("GitHub API 请求失败: HTTP {}", resp.status());
-                let _ = st.db.update_subscription_sync(id, &status);
-                return (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": status }))).into_response();
-            }
+        let api = format!("https://api.github.com/repos/{owner}/{repo}");
+        let mut revision = None;
+        let snapshot = async {
+            let data = github_response_bytes(
+                client.get(format!("{api}/commits/HEAD"))
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .header(header::ACCEPT, "application/vnd.github+json"),
+                1024 * 1024,
+            ).await?;
+            let head: GitHubCommit = serde_json::from_slice(&data)?;
+            anyhow::ensure!(is_github_sha(&head.sha), "无效的 GitHub 提交 SHA");
+            revision = Some(head.sha[..12].to_owned());
+            let tree_sha = head.commit.tree.sha;
+            anyhow::ensure!(is_github_sha(&tree_sha), "无效的 GitHub 文件树 SHA");
+            let data = github_response_bytes(
+                client.get(format!("{api}/git/trees/{tree_sha}?recursive=1")),
+                MAX_GITHUB_TREE_BYTES,
+            ).await?;
+            let tree: GitHubTree = serde_json::from_slice(&data)?;
+            anyhow::ensure!(tree.sha == tree_sha, "GitHub 文件树 SHA 与提交不符");
+            let raw_root = reqwest::Url::parse(&format!(
+                "https://raw.githubusercontent.com/{owner}/{repo}/{}", head.sha
+            ))?;
+            Ok::<_, anyhow::Error>((raw_root, tree.scripts(&sub.selected_plugins)?))
+        }.await;
+        let commit = revision.as_deref().unwrap_or("未知提交");
+        let (raw_root, scripts) = match snapshot {
+            Ok(snapshot) => snapshot,
             Err(err) => {
-                let status = format!("仓库拉取异常: {err}");
+                let status = format!("仓库同步失败 [{commit}]: {err}");
                 let _ = st.db.update_subscription_sync(id, &status);
                 return (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": status }))).into_response();
+            }
+        };
+        let total_files = scripts.len();
+        let mut downloaded = 0usize;
+        let mut failed = 0usize;
+        let mut created_tasks = 0usize;
+        let gh_proxy = get_gh_proxy_prefix(&st.db);
+        for entry in scripts {
+            let content = match download_github_script(&client, &api, &raw_root, &gh_proxy, &entry).await {
+                Ok(content) => content,
+                Err(err) => {
+                    tracing::warn!(path = %entry.path, %err, "仓库脚本下载失败");
+                    failed += 1;
+                    continue;
+                }
+            };
+            let rel_path = entry.path;
+            let local_rel = rel_path.strip_prefix("plugins/").unwrap_or(&rel_path);
+            if let Ok(dest) = plugin_mgr::write_script(
+                &st.config.global.plugins_dir, &format!("{repo}/{local_rel}"), &content
+            ) {
+                downloaded += 1;
+                // Any .js file exporting `run` becomes a scheduled subtask; helper modules are downloaded only
+                if sub.auto_add_cron
+                    && (content.contains("export async function run")
+                        || content.contains("export function run"))
+                {
+                    let stem = local_rel.trim_end_matches(".js");
+                    let plugin_name = format!("{repo}/{stem}");
+                    let meta = plugin_mgr::parse_meta(&dest, plugin_name.clone());
+                    let base_cron = meta.cron.unwrap_or_else(|| "0 8 * * *".to_string());
+                    let batch_idx = (created_tasks as i64) / sub.batch_size.max(1);
+                    let staggered = stagger_cron(&base_cron, batch_idx * sub.stagger_mins);
+                    let _ = st.db.upsert_task(
+                        None,
+                        &meta.title,
+                        true,
+                        "js",
+                        Some(&plugin_name),
+                        None,
+                        &[],
+                        &staggered,
+                        180,
+                        "s",
+                        60,
+                        &sub.name,
+                        Some(&sub.name),
+                    );
+                    created_tasks += 1;
+                }
+            } else {
+                failed += 1;
             }
         }
+        let status = if failed > 0 {
+            format!("仓库同步失败 [{commit}]: {downloaded}/{total_files} 个脚本 (失败 {failed})，创建/更新 {created_tasks} 个子任务")
+        } else {
+            format!("仓库同步成功 [{commit}]: {downloaded}/{total_files} 个脚本，创建/更新 {created_tasks} 个子任务")
+        };
+        let _ = st.db.update_subscription_sync(id, &status);
+        return Json(json!({ "ok": failed == 0, "status": status })).into_response();
     }
 
     // If URL ends with .json, treat as a multi-task subscription manifest with batch staggering
@@ -1580,6 +1655,29 @@ async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl In
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_script_verification_uses_original_bytes() {
+        let sha = "ce013625030ba8dba906f756967f9e9ca394464a";
+        assert_eq!(verified_github_script(b"hello\n".to_vec(), sha).unwrap(), "hello\n");
+        assert!(verified_github_script(b"hello\r\n".to_vec(), sha).is_err());
+    }
+
+    #[test]
+    fn github_tree_rejects_incomplete_and_empty_selections() {
+        let tree = |truncated| GitHubTree {
+            sha: "ce013625030ba8dba906f756967f9e9ca394464a".to_owned(),
+            truncated,
+            tree: vec![GitHubTreeEntry {
+                path: "plugins/demo/main.js".to_owned(),
+                kind: "blob".to_owned(),
+                sha: "ce013625030ba8dba906f756967f9e9ca394464a".to_owned(),
+            }],
+        };
+        assert!(tree(true).scripts(&[]).is_err());
+        assert!(tree(false).scripts(&["missing".to_owned()]).is_err());
+        assert_eq!(tree(false).scripts(&["demo".to_owned()]).unwrap()[0].path, "plugins/demo/main.js");
+    }
 
     #[tokio::test]
     async fn api_rejects_cross_origin_browser_requests() {
