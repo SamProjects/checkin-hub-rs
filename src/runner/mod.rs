@@ -18,6 +18,17 @@ pub struct CheckinResult {
     pub details: Option<String>,
 }
 
+#[derive(Debug)]
+struct SecurityAlert(&'static str);
+
+impl std::fmt::Display for SecurityAlert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "安全警报：{}", self.0)
+    }
+}
+
+impl std::error::Error for SecurityAlert {}
+
 pub async fn execute_task(
     task: &TaskConfig,
     global: &GlobalConfig,
@@ -51,6 +62,15 @@ pub async fn execute_task(
 
         let mut result = match timeout(task_timeout, fut).await {
             Ok(Ok(res)) => res,
+            Ok(Err(err)) if err.is::<SecurityAlert>() => {
+                results.push(CheckinResult {
+                    account: format!("账号#{}", idx + 1),
+                    ok: false,
+                    summary: err.to_string(),
+                    details: None,
+                });
+                break;
+            }
             Ok(Err(err)) => CheckinResult {
                 account: label,
                 ok: false,
@@ -74,7 +94,9 @@ pub async fn execute_task(
 pub fn format_notification(task_name: &str, results: &[CheckinResult]) -> (String, String) {
     let total = results.len();
     let ok_count = results.iter().filter(|r| r.ok).count();
-    let title = if ok_count == total {
+    let title = if results.iter().any(|r| !r.ok && r.summary.starts_with("安全警报：")) {
+        format!("安全警报 {task_name}")
+    } else if ok_count == total {
         format!("成功 {task_name}")
     } else if ok_count == 0 {
         format!("失败 {task_name}")
