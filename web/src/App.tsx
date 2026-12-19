@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
   Clock,
@@ -78,6 +78,10 @@ export default function App() {
   const [taskFilter, setTaskFilter] = useState("全部");
   const [taskSearch, setTaskSearch] = useState("");
   const [subs, setSubs] = useState<any[]>([]);
+  const pendingSubSyncs = useRef(new Set<number>());
+  const [syncingSubIds, setSyncingSubIds] = useState(new Set<number>());
+  const savingSub = useRef(false);
+  const [isSavingSub, setIsSavingSub] = useState(false);
   const [envs, setEnvs] = useState<any[]>([]);
   const [scripts, setScripts] = useState<any[]>([]);
   const [activeScript, setActiveScript] = useState<{ name: string; content: string }>({ name: "", content: "" });
@@ -146,6 +150,33 @@ export default function App() {
   }, [tasks, tab, auth?.authenticated]);
 
   const loadSubs = async () => setSubs(await api("/api/subscriptions"));
+  const syncSubscription = async (id: number, message = "正在同步...") => {
+    const pending = pendingSubSyncs.current;
+    if (pending.has(id)) return;
+    pending.add(id);
+    setSyncingSubIds(new Set(pending));
+    toast(message);
+    let result: string;
+    try {
+      const response = await api<{ ok?: boolean; status?: string; error?: string }>(
+        `/api/subscriptions/${id}/sync`, { method: "POST" },
+      );
+      result = response.ok === true
+        ? response.status || "同步完成"
+        : `同步失败：${response.error || response.status || "服务器未确认同步成功"}`;
+    } catch (error) {
+      result = `同步失败：${error instanceof Error ? error.message : "请求异常"}`;
+    }
+    try {
+      await loadSubs();
+    } catch {
+      result += "。无法刷新订阅状态";
+    } finally {
+      pending.delete(id);
+      setSyncingSubIds(new Set(pending));
+      toast(result);
+    }
+  };
   const loadEnvs = async () => setEnvs(await api("/api/envs"));
   const loadScripts = async () => setScripts(await api("/api/scripts"));
   const loadLogs = async () => setLogs(await api("/api/logs?limit=100"));
@@ -558,9 +589,11 @@ export default function App() {
                           : <span className="badge neutral">全部</span>}
                       </td>
                       <td><span className="badge neutral mono">每 {s.batch_size} 个错峰 {s.stagger_mins}m</span></td>
-                      <td>{s.last_status || "-"}</td>
+                      <td>{s.last_status || "-"}{s.last_sync_at && <small>{localTime(s.last_sync_at)}</small>}</td>
                       <td style={{ display: "flex", gap: 6 }}>
-                        <button className="btn sm primary" onClick={async () => { toast("正在同步..."); const r = await api(`/api/subscriptions/${s.id}/sync`, { method: "POST" }); toast(r.status); loadSubs(); }}><RefreshCw size={12} /> 同步</button>
+                        <button className="btn sm primary" disabled={isSavingSub || syncingSubIds.has(s.id)} onClick={() => {
+                          if (!savingSub.current) void syncSubscription(s.id);
+                        }}><RefreshCw size={12} /> {syncingSubIds.has(s.id) ? "同步中…" : "同步"}</button>
                         <button className="btn sm" onClick={async () => {
                           setSubForm({ id: s.id, name: s.name, url: s.url, batch_size: s.batch_size, stagger_mins: s.stagger_mins, selected_plugins: s.selected_plugins || [] });
                           setDiscoveredPlugins([]);
@@ -976,20 +1009,26 @@ export default function App() {
         <form onSubmit={async e => {
           e.preventDefault();
           const editId = subForm.id;
-          const res = await api(editId ? `/api/subscriptions/${editId}` : "/api/subscriptions", {
-            method: editId ? "PUT" : "POST",
-            body: JSON.stringify({ ...subForm, auto_add_cron: true }),
-          });
-          const savedId = editId || res.id;
-          setSubModal(false);
-          setDiscoveredPlugins([]);
-          setSubForm({ name: "", url: "", batch_size: 2, stagger_mins: 15, selected_plugins: [] });
-          toast(editId ? "已更新，正在同步所选插件..." : "订阅已添加，正在同步...");
+          if (savingSub.current || (editId !== undefined && pendingSubSyncs.current.has(editId))) return;
+          savingSub.current = true;
+          setIsSavingSub(true);
           try {
-            const sr = await api(`/api/subscriptions/${savedId}/sync`, { method: "POST" });
-            toast(sr.status || "同步完成");
-          } catch (err: any) { toast(err.message); }
-          loadSubs();
+            const res = await api<{ id: number }>(editId ? `/api/subscriptions/${editId}` : "/api/subscriptions", {
+              method: editId ? "PUT" : "POST",
+              body: JSON.stringify({ ...subForm, auto_add_cron: true }),
+            });
+            const savedId = editId ?? res.id;
+            if (!Number.isInteger(savedId)) throw new Error("服务器未返回订阅编号");
+            setSubModal(false);
+            setDiscoveredPlugins([]);
+            setSubForm({ name: "", url: "", batch_size: 2, stagger_mins: 15, selected_plugins: [] });
+            await syncSubscription(savedId, editId ? "已更新，正在同步所选插件..." : "订阅已添加，正在同步...");
+          } catch (error) {
+            toast(`保存订阅失败：${error instanceof Error ? error.message : "请求异常"}`);
+          } finally {
+            savingSub.current = false;
+            setIsSavingSub(false);
+          }
         }}>
           <div className="field"><label>订阅名称</label><input type="text" value={subForm.name} onChange={e => setSubForm({ ...subForm, name: e.target.value })} required placeholder="checkin-hub-rs-plugins" /></div>
           <div className="field">
@@ -1041,7 +1080,9 @@ export default function App() {
           </div>
           <div className="modal-foot">
             <button type="button" className="btn" onClick={() => setSubModal(false)}>取消</button>
-            <button type="submit" className="btn primary">保存并同步</button>
+            <button type="submit" className="btn primary" disabled={isSavingSub || (subForm.id !== undefined && syncingSubIds.has(subForm.id))}>
+              {isSavingSub ? "处理中…" : "保存并同步"}
+            </button>
           </div>
         </form>
       </Modal>
