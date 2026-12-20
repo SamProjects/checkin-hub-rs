@@ -83,7 +83,8 @@ jobs:
           fi
           exec ./checkin-hub-rs -c config.toml daemon --port 5700
           EOF
-          chmod +x dist/start.sh dist/checkin-hub-rs
+          cp scripts/install-openwrt-update.sh scripts/openwrt-update.sh dist/
+          chmod +x dist/start.sh dist/checkin-hub-rs dist/install-openwrt-update.sh dist/openwrt-update.sh
           tar -czf checkin-hub-rs-${{ matrix.target }}.tar.gz -C dist .
 
       - name: Package Windows zip
