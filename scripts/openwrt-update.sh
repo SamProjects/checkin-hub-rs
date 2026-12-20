@@ -1,5 +1,5 @@
 #!/bin/sh
-# Root cron entry point for a requested OpenWrt patch upgrade.
+# Root entry point for a requested patch upgrade on OpenWrt or systemd Linux.
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 LC_ALL=C
@@ -10,6 +10,9 @@ root=/opt/checkin-hub-rs
 program=$root/checkin-hub-rs
 helper=$root/openwrt-update.sh
 init=/etc/init.d/checkin-hub-rs
+unit=/etc/systemd/system/checkin-hub-rs.service
+systemctl=/usr/bin/systemctl
+jq=/usr/bin/jq
 state=$root/.upgrade
 public_key=$state/release.pub
 inbox=$state/inbox
@@ -44,12 +47,23 @@ protected_executable() {
 [ "$(id -u)" = 0 ] || exit 1
 [ -d "$request" ] || [ -f "$work/transaction" ] || exit 0
 
-for path in / /opt "$root" /etc /etc/init.d "$state"; do
+for path in / /opt "$root" /etc "$state"; do
     protected_dir "$path" || die 'Unsafe upgrade directory'
 done
-for path in "$program" "$helper" "$init"; do
-    protected_executable "$path" || die 'Unsafe executable or init script'
+for path in "$program" "$helper"; do
+    protected_executable "$path" || die 'Unsafe upgrade executable'
 done
+if [ -e /etc/openwrt_release ]; then
+    openwrt=1
+    protected_dir /etc/init.d && protected_executable "$init" || die 'Unsafe OpenWrt init script'
+else
+    openwrt=0
+    for path in /etc/systemd /etc/systemd/system /usr /usr/bin; do
+        protected_dir "$path" || die 'Unsafe systemd directory'
+    done
+    [ -f "$unit" ] && protected "$unit" || die 'Unsafe systemd service unit'
+    protected_executable "$systemctl" && protected_executable "$jq" || die 'Missing or unsafe systemd upgrade dependency'
+fi
 [ -d "$inbox" ] && [ ! -L "$inbox" ] &&
     [ "$(stat -c %u "$inbox")" != 0 ] &&
     [ "$(stat -c %a "$inbox")" = 700 ] || die 'Unsafe upgrade inbox'
@@ -79,7 +93,11 @@ status() {
 }
 
 restart() {
-    timeout -s KILL 30 "$init" restart 9>&- >/dev/null 2>&1
+    if [ "$openwrt" = 1 ]; then
+        timeout -s KILL 30 "$init" restart 9>&- >/dev/null 2>&1
+    else
+        timeout -s KILL 30 "$systemctl" restart checkin-hub-rs.service 9>&- >/dev/null 2>&1
+    fi
 }
 
 # Keep the original program until the rollback restart has completed so a later
@@ -112,7 +130,7 @@ finish() {
     rm -f "$work/transaction"
     sync
     rm -f "$work/backup" "$work/api" "$work/archive" "$work/program" \
-        "$work/saved" "$work/restore" "$work/manifest" "$work/signature"
+        "$work/saved" "$work/restore" "$work/manifest" "$work/signature" "$work/health"
     exit "$code"
 }
 
@@ -148,11 +166,22 @@ https() {
 }
 
 # Bound the output independently of curl's Content-Length handling.
-(ulimit -f 2048; https --max-time 30 --max-filesize 1048576 --output "$work/api" "$latest") || die 'Release metadata download failed'
+(ulimit -f 2048 && https --max-time 30 --max-filesize 1048576 --output "$work/api" "$latest") || die 'Release metadata download failed'
 [ "$(wc -c < "$work/api")" -le 1048576 ] || die 'Release metadata exceeds size limit'
-tag=$(jsonfilter -i "$work/api" -e '@.tag_name')
-[ "$(jsonfilter -i "$work/api" -e '@.draft')" = false ] &&
-    [ "$(jsonfilter -i "$work/api" -e '@.prerelease')" = false ] || die 'Release is not stable'
+read_json() {
+    if [ "$openwrt" = 1 ]; then
+        jsonfilter -i "$1" -e "@.$2"
+    else
+        case $2 in
+            draft|prerelease) "$jq" -er ".$2 | tostring" "$1" ;;
+            *) "$jq" -er ".$2" "$1" ;;
+        esac
+    fi
+}
+
+tag=$(read_json "$work/api" tag_name)
+[ "$(read_json "$work/api" draft)" = false ] &&
+    [ "$(read_json "$work/api" prerelease)" = false ] || die 'Release is not stable'
 case $tag in v*) next=${tag#v} ;; *) die 'Invalid release tag' ;; esac
 version "$next" || die 'Invalid release tag'
 if [ "${current%.*}" != "${next%.*}" ] || [ "${next##*.}" -le "${current##*.}" ]; then
@@ -160,13 +189,18 @@ if [ "${current%.*}" != "${next%.*}" ] || [ "${next##*.}" -le "${current##*.}" ]
     exit 0
 fi
 
-case "$(uname -m)" in
-    x86_64|aarch64) target=$(uname -m)-unknown-linux-musl ;;
+architecture=$(uname -m)
+case "$architecture" in
+    x86_64|aarch64) target=$architecture-unknown-linux-musl ;;
     armv7l) target=armv7-unknown-linux-musleabihf ;;
-    *) die 'Unsupported OpenWrt architecture' ;;
+    *) die 'Unsupported architecture' ;;
 esac
 asset=checkin-hub-rs-$target.tar.gz
-digest=$(jsonfilter -i "$work/api" -e "@.assets[@.name=\"$asset\"].digest")
+if [ "$openwrt" = 1 ]; then
+    digest=$(jsonfilter -i "$work/api" -e "@.assets[@.name=\"$asset\"].digest")
+else
+    digest=$("$jq" -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest' "$work/api")
+fi
 case $digest in sha256:*) digest=${digest#sha256:} ;; *) die 'Missing SHA-256 asset digest' ;; esac
 case $digest in *[!0-9a-f]*) die 'Invalid SHA-256 asset digest' ;; esac
 [ "${#digest}" -eq 64 ] || die 'Invalid SHA-256 asset digest'
@@ -174,18 +208,18 @@ case $digest in *[!0-9a-f]*) die 'Invalid SHA-256 asset digest' ;; esac
 command -v usign >/dev/null || die 'Missing usign command'
 asset_url=$upstream/releases/download/$tag/$asset
 
-(ulimit -f 131072; https --location --max-redirs 3 --max-time 120 --max-filesize 67108864 \
+(ulimit -f 131072 && https --location --max-redirs 3 --max-time 120 --max-filesize 67108864 \
     --output "$work/archive" "$asset_url") || die 'Asset download failed'
 [ "$(wc -c < "$work/archive")" -le 67108864 ] || die 'Release asset exceeds size limit'
 actual=$(sha256sum "$work/archive")
 [ "${actual%% *}" = "$digest" ] || die 'Release asset digest mismatch'
-(ulimit -f 8; https --location --max-redirs 3 --max-time 30 --max-filesize 4096 \
+(ulimit -f 8 && https --location --max-redirs 3 --max-time 30 --max-filesize 4096 \
     --output "$work/signature" "$asset_url.sig") || die 'Release signature download failed'
 [ -s "$work/signature" ] && [ "$(wc -c < "$work/signature")" -le 4096 ] || die 'Invalid release signature size'
 printf '%s\n' "checkin-hub-rs $tag $asset $digest" > "$work/manifest"
 timeout -s KILL 5 usign -V -p "$public_key" -m "$work/manifest" -x "$work/signature" >/dev/null 2>&1 ||
     die 'Release signature verification failed'
-(ulimit -f 131072; timeout -s KILL 30 tar -xOzf "$work/archive" ./checkin-hub-rs > "$work/program") ||
+(ulimit -f 131072 && timeout -s KILL 30 tar -xOzf "$work/archive" ./checkin-hub-rs > "$work/program") ||
     die 'Cannot extract release executable'
 [ -s "$work/program" ] && [ "$(wc -c < "$work/program")" -le 67108864 ] ||
     die 'Invalid release executable size'
@@ -199,10 +233,11 @@ sync
 restart || die 'Service restart failed'
 
 health() {
-    curl -q --noproxy '*' --proto '=http' --silent --fail \
+    (ulimit -f 16 && curl -q --noproxy '*' --proto '=http' --silent --fail \
         --connect-timeout 2 --max-time 2 --max-filesize 8192 \
-        http://127.0.0.1:5700/api/auth/status |
-        jsonfilter -e '@.version'
+        --output "$work/health" http://127.0.0.1:5700/api/auth/status) &&
+        [ "$(wc -c < "$work/health")" -le 8192 ] &&
+        read_json "$work/health" version
 }
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
     if [ "$(health)" = "$next" ]; then
