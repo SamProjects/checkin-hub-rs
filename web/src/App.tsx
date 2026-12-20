@@ -65,6 +65,32 @@ function normalizePluginUrl(value: unknown): URL | undefined {
   }
 }
 
+type OnlineUpdateStatus = {
+  enabled: boolean;
+  status: "disabled" | "idle" | "pending" | "running" | "success" | "failed" | "rollback";
+  current: string;
+};
+
+type UpdateInfo = {
+  has_update: boolean;
+  online_eligible?: boolean;
+  latest: string;
+  target: string;
+  notes?: string;
+};
+
+const updateStatusText: Record<OnlineUpdateStatus["status"], string> = {
+  disabled: "在线升级未启用",
+  idle: "等待发起升级",
+  pending: "升级已排队，计划任务通常在约 1 分钟内启动",
+  running: "正在升级，服务可能短暂断开",
+  success: "升级完成",
+  failed: "升级失败，请查看 OpenWrt 系统日志",
+  rollback: "升级失败，已回滚，请查看 OpenWrt 系统日志",
+};
+
+const updateTargetKey = "checkin_hub_update_target";
+
 type PluginReview = { name: string; domains: string[]; sha256: string };
 type PluginWriteResponse = { ok?: boolean; status?: string; error?: string; review?: PluginReview[] };
 
@@ -102,7 +128,11 @@ export default function App() {
   const [settingTab, setSettingTab] = useState<SettingTab>("notify");
   const [theme, setTheme] = useState(localStorage.getItem("checkin_theme") || "system");
   const [ghProxy, setGhProxy] = useState("");
-  const [updateInfo, setUpdateInfo] = useState<any>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [onlineUpdate, setOnlineUpdate] = useState<OnlineUpdateStatus | null>(null);
+  const [updateMessage, setUpdateMessage] = useState("");
+  const [updating, setUpdating] = useState(false);
+  const updateInProgress = useRef(false);
 
   // Modals
   const [taskModal, setTaskModal] = useState<any | null>(null);
@@ -160,6 +190,85 @@ export default function App() {
     const timer = window.setTimeout(() => loadTasks().catch(e => toast(e.message)), 3000);
     return () => clearTimeout(timer);
   }, [tasks, tab, auth?.authenticated]);
+
+  const readUpdateStatus = async () => {
+    const status = await api<OnlineUpdateStatus>("/api/system/update/status", {
+      cache: "no-store", signal: AbortSignal.timeout(8000),
+    });
+    setOnlineUpdate(status);
+    return status;
+  };
+
+  const waitForUpdate = async (target: string | null) => {
+    const deadline = Date.now() + 10 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => window.setTimeout(resolve, 3000));
+      let status: OnlineUpdateStatus;
+      try {
+        status = await readUpdateStatus();
+      } catch {
+        setUpdateMessage("暂时无法连接，正在等待服务恢复…");
+        continue;
+      }
+      setUpdateMessage("");
+      if (status.status === "success") {
+        if (!target) return;
+        if (status.current?.replace(/^v/i, "") === target.replace(/^v/i, "")) {
+          sessionStorage.removeItem(updateTargetKey);
+          setUpdateMessage(`已确认升级至 ${status.current}，正在刷新页面…`);
+          window.location.reload();
+          return;
+        }
+        setUpdateMessage(`已报告升级完成，正在确认服务版本 ${target}…`);
+      } else if (status.status === "failed" || status.status === "rollback" || !status.enabled) {
+        sessionStorage.removeItem(updateTargetKey);
+        return;
+      }
+    }
+    setUpdateMessage("等待超时，尚未确认升级结果。可重新读取升级状态或查看 OpenWrt 系统日志。");
+  };
+
+  const monitorUpdate = async (target: string | null, request = false) => {
+    if (updateInProgress.current) return;
+    updateInProgress.current = true;
+    setUpdating(true);
+    setUpdateMessage("");
+    try {
+      if (request) {
+        await api("/api/system/update", { method: "POST", signal: AbortSignal.timeout(8000) });
+        if (target) sessionStorage.setItem(updateTargetKey, target);
+        setUpdateMessage(updateStatusText.pending);
+      }
+      await waitForUpdate(target);
+    } catch (error) {
+      setUpdateMessage(`升级请求失败：${error instanceof Error ? error.message : "请求异常"}`);
+    } finally {
+      updateInProgress.current = false;
+      setUpdating(false);
+    }
+  };
+
+  const refreshUpdateStatus = async () => {
+    try {
+      const status = await readUpdateStatus();
+      const target = sessionStorage.getItem(updateTargetKey);
+      if (status.enabled && (status.status === "pending" || status.status === "running" ||
+          (status.status === "success" && target))) {
+        void monitorUpdate(target);
+      } else {
+        sessionStorage.removeItem(updateTargetKey);
+        setUpdateMessage("");
+      }
+    } catch {
+      setUpdateMessage("无法读取在线升级状态，仍可通过官方发布页手动升级。");
+    }
+  };
+
+  useEffect(() => {
+    if (auth?.authenticated && tab === "settings" && settingTab === "system" && !updateInProgress.current) {
+      void refreshUpdateStatus();
+    }
+  }, [auth?.authenticated, tab, settingTab]);
 
   const finishPluginReview = (approved: boolean) => {
     const decide = reviewDecision.current;
@@ -816,22 +925,39 @@ export default function App() {
                 <div className="card">
                   <div className="card-header"><h3 className="card-title">版本检查</h3></div>
                   <p style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 0 }}>
-                    当前版本：<strong className="mono">v{auth.version}</strong>。请由主机管理员备份数据后更新程序或容器。
+                    当前版本：<strong className="mono">v{onlineUpdate?.current || auth.version}</strong>。升级前请备份数据。
                   </p>
-                  <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
-                    <button className="btn" onClick={async () => {
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
+                    <button className="btn" disabled={updating} onClick={async () => {
                       toast("正在检查最新版本...");
+                      setUpdateInfo(null);
+                      void refreshUpdateStatus();
                       try {
-                        const info = await api("/api/system/update/check");
+                        const info = await api<UpdateInfo>("/api/system/update/check");
                         setUpdateInfo(info);
                         toast(info.has_update ? `发现新版本 ${info.latest}` : "当前已是最新版本");
                       } catch (err: any) { toast(err.message); }
                     }}><RefreshCw size={14} /> 检查更新</button>
-                    {updateInfo?.has_update && (
-                      <a className="btn primary" href="https://github.com/SamProjects/checkin-hub-rs/releases/latest"
-                         target="_blank" rel="noopener noreferrer">前往官方发布页</a>
+                    <button className="btn" disabled={updating} onClick={refreshUpdateStatus}>读取升级状态</button>
+                    {onlineUpdate?.enabled && updateInfo?.has_update && updateInfo.online_eligible && (
+                      <button className="btn primary"
+                        disabled={updating || onlineUpdate.status === "pending" || onlineUpdate.status === "running"}
+                        onClick={() => {
+                          if (window.confirm(`已备份数据，确认升级至 ${updateInfo.latest}？升级时服务可能短暂中断。`)) {
+                            void monitorUpdate(updateInfo.latest, true);
+                          }
+                        }}>在线升级</button>
                     )}
+                    <a className="btn" href="https://github.com/SamProjects/checkin-hub-rs/releases/latest"
+                       target="_blank" rel="noopener noreferrer">官方发布页（手动升级）</a>
                   </div>
+                  {onlineUpdate && (
+                    <p role="status" className={onlineUpdate.status === "failed" || onlineUpdate.status === "rollback" ? "security-alert" : undefined}>
+                      {updateStatusText[onlineUpdate.status]}
+                      {!onlineUpdate.enabled && <>。OpenWrt 设备需由管理员从官方发布包运行一次 <code>install-openwrt-update.sh</code> 启用。</>}
+                    </p>
+                  )}
+                  {updateMessage && <p role="status">{updateMessage}</p>}
                   {updateInfo && (
                     <div style={{ fontSize: 13, background: "var(--surface-subtle)", padding: 12, borderRadius: 8 }}>
                       <div>
