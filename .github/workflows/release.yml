@@ -17,6 +17,10 @@ jobs:
     name: Build ${{ matrix.target }}
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    outputs:
+      sha256_x86_64: ${{ steps.linux_digest.outputs.sha256_x86_64 }}
+      sha256_aarch64: ${{ steps.linux_digest.outputs.sha256_aarch64 }}
+      sha256_armv7: ${{ steps.linux_digest.outputs.sha256_armv7 }}
     strategy:
       fail-fast: false
       matrix:
@@ -101,6 +105,16 @@ jobs:
           printf '@echo off\r\nchcp 65001 >nul\r\nif not exist config.toml (\r\n  copy config.example.toml config.toml >nul\r\n  echo 已初始化 config.toml\r\n)\r\necho Starting checkin-hub-rs on http://127.0.0.1:5700 ...\r\ncheckin-hub-rs.exe -c config.toml daemon --port 5700\r\npause\r\n' > dist/start.bat
           (cd dist && zip -rq ../checkin-hub-rs-${{ matrix.target }}.zip .)
 
+      - name: Record Linux package digest
+        id: linux_digest
+        if: matrix.os == 'linux' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          checksum="$(sha256sum -- "checkin-hub-rs-$BUILD_TARGET.tar.gz")"
+          printf 'sha256_%s=%s\n' "${BUILD_TARGET%%-*}" "${checksum%% *}" >> "$GITHUB_OUTPUT"
+
       - name: Upload Release Asset
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -149,6 +163,9 @@ jobs:
         id: sign
         env:
           CHECKIN_RELEASE_SIGNING_KEY: ${{ secrets.CHECKIN_RELEASE_SIGNING_KEY }}
+          BUILD_SHA256_X86_64: ${{ needs.build.outputs.sha256_x86_64 }}
+          BUILD_SHA256_AARCH64: ${{ needs.build.outputs.sha256_aarch64 }}
+          BUILD_SHA256_ARMV7: ${{ needs.build.outputs.sha256_armv7 }}
           CHECKIN_RELEASE_PUBLIC_KEY: ${{ vars.CHECKIN_RELEASE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
@@ -169,10 +186,26 @@ jobs:
           printf '%s\n' "$CHECKIN_RELEASE_SIGNING_KEY" > "$key"
           unset CHECKIN_RELEASE_SIGNING_KEY
           printf '%s\n' "$CHECKIN_RELEASE_PUBLIC_KEY" > release.pub
-          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
+          declare -A build_digests=(
+            [x86_64]="$BUILD_SHA256_X86_64"
+            [aarch64]="$BUILD_SHA256_AARCH64"
+            [armv7]="$BUILD_SHA256_ARMV7"
+          )
+          targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf)
+          for target in "${targets[@]}"; do
             asset="checkin-hub-rs-$target.tar.gz"
             checksum="$(sha256sum -- "$asset")"
             digesthex="${checksum%% *}"
+            expected="${build_digests[${target%%-*}]}"
+            if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$digesthex" != "$expected" ]]; then
+              echo "::error::$asset does not match the digest from this workflow's build."
+              exit 1
+            fi
+          done
+
+          for target in "${targets[@]}"; do
+            asset="checkin-hub-rs-$target.tar.gz"
+            digesthex="${build_digests[${target%%-*}]}"
             printf '%s\n' "checkin-hub-rs $RELEASE_TAG $asset $digesthex" > message
             ./usign -S -s "$key" -m message -x "$asset.sig"
             ./usign -V -p release.pub -m message -x "$asset.sig"
