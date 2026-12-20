@@ -86,6 +86,19 @@ elif tool == "jsonfilter":
         for item in document["assets"]:
             if item["name"] == asset and key in item:
                 print(item[key])
+elif tool == "jq":
+    document = json.loads(Path(args[-1]).read_text())
+    if "--arg" in args:
+        asset = args[args.index("--arg") + 2]
+        value, = (item["digest"] for item in document["assets"] if item["name"] == asset)
+    else:
+        field = args[-2].split()[0].removeprefix(".")
+        value = document[field]
+    print(json.dumps(value) if isinstance(value, bool) else value)
+elif tool == "systemctl":
+    assert args == ["restart", "checkin-hub-rs.service"], args
+    with (root / "service-events").open("a") as log:
+        print(args[0], file=log)
 elif tool == "usign":
     assert "-V" in args, args
     message = Path(args[args.index("-m") + 1]).read_text()
@@ -122,7 +135,8 @@ else:
 '''
 
 
-class UpdateTest(unittest.TestCase):
+class OpenWrtUpdateTest(unittest.TestCase):
+    openwrt = True
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -133,7 +147,8 @@ class UpdateTest(unittest.TestCase):
         (self.inbox.parent / "release.pub").write_text("fixture public key")
         self.service = self.root / "etc/init.d/checkin-hub-rs"
         self.service.parent.mkdir(parents=True)
-        executable(self.service, '#!/bin/sh\nprintf "%s\\n" "$1" >> "$FIXTURE_ROOT/service-events"\n')
+        if self.openwrt:
+            executable(self.service, '#!/bin/sh\nprintf "%s\\n" "$1" >> "$FIXTURE_ROOT/service-events"\n')
         self.binary = self.prefix / "checkin-hub-rs"
         self.binary.write_bytes(version_binary("1.0.0"))
         self.binary.chmod(0o755)
@@ -162,9 +177,24 @@ class UpdateTest(unittest.TestCase):
         jsonfilter = shlex.split(os.environ.get("OPENWRT_TEST_JSONFILTER", ""))
         if jsonfilter:
             self.env["FIXTURE_JSONFILTER"] = json.dumps(jsonfilter)
+        if self.openwrt:
+            (self.root / "etc/openwrt_release").touch()
+        else:
+            unit = self.root / "etc/systemd/system/checkin-hub-rs.service"
+            unit.parent.mkdir(parents=True)
+            unit.touch()
+            usr_bin = self.root / "usr/bin"
+            usr_bin.mkdir(parents=True)
+            executable(usr_bin / "systemctl", TOOL)
+            host_jq = shutil.which("jq")
+            if host_jq:
+                shutil.copyfile(host_jq, usr_bin / "jq")
+                (usr_bin / "jq").chmod(0o755)
+            else:
+                executable(usr_bin / "jq", TOOL)
         source = SCRIPT.read_text()
         source = re.sub(r"^PATH=.*$", f"PATH={self.env['PATH']}", source, flags=re.M)
-        source = re.sub(r"(?<![\w/])/(opt|etc)(?=[/\s]|$)", lambda match: f"{self.root}{match[0]}", source)
+        source = re.sub(r"(?<![\w/])/(opt|etc|usr)(?=[/\s]|$)", lambda match: f"{self.root}{match[0]}", source)
         self.script = self.prefix / SCRIPT.name
         executable(self.script, source)
         self.metadata_url = "https://api.github.com/repos/SamProjects/checkin-hub-rs/releases/latest"
@@ -297,6 +327,10 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual((self.inbox.parent / "status").read_text().strip(), "rollback")
         self.assertFalse((self.inbox.parent / "work/transaction").exists())
         self.assertFalse((self.inbox / "request").exists())
+
+
+class SystemdUpdateTest(OpenWrtUpdateTest):
+    openwrt = False
 
 
 if __name__ == "__main__":
