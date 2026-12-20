@@ -150,22 +150,16 @@ if [ "$action" = uninstall ]; then
     exit 0
 fi
 
-source_key=$source_dir/release.pub
+key_tmp=$(mktemp "$upgrade/.release-pub.XXXXXX")
+"$app/checkin-hub-rs" --print-update-key > "$key_tmp" ||
+    die "已安装的程序无法导出内置发布公钥。"
+fingerprint=$(usign -F -p "$key_tmp") || die "无法读取内置发布公钥。"
 if absent "$key"; then
-    absent "$source_key" && die "首次安装请在安装脚本旁放置受信任的 release.pub。"
-    trusted_file "$source_key"
-    fingerprint=$(usign -F -p "$source_key") || die "无法读取发布公钥：$source_key"
-    key_tmp=$(mktemp "$upgrade/.release-pub.XXXXXX")
-    cp "$source_key" "$key_tmp"
     chmod 0644 "$key_tmp"
     mv -f "$key_tmp" "$key"
 else
     trusted_file "$key"
-    if ! absent "$source_key"; then
-        trusted_file "$source_key"
-        cmp -s "$source_key" "$key" || die "安装包旁的公钥与已信任公钥不同：$key"
-    fi
-    fingerprint=$(usign -F -p "$key") || die "无法读取已信任的发布公钥：$key"
+    cmp -s "$key_tmp" "$key" || die "内置公钥与已信任公钥不同：$key"
     chmod 0644 "$key"
 fi
 printf '受信任的发布公钥指纹：%s\n' "$fingerprint"

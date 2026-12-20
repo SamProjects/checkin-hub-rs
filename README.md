@@ -12,7 +12,7 @@
 usign -G -s release.sec -p release.pub
 ```
 
-将 `release.sec` 的内容存入本人可信 GitHub 仓库的 Actions secret `CHECKIN_RELEASE_SIGNING_KEY`。首次安装前，通过独立可信渠道手动将 `release.pub` 复制到路由器上安装脚本所在目录。安装器显示公钥指纹并将公钥保存到 `/opt/checkin-hub-rs/.upgrade/release.pub`。可在生成公钥的设备上运行 `usign -F -p release.pub` 对照指纹。重复安装沿用已信任的公钥，遇到不同文件会停止。准备好公钥后执行：
+将 `release.sec` 的全文存入本人可信 GitHub 仓库的 Actions secret `CHECKIN_RELEASE_SIGNING_KEY`，将 `release.pub` 的全文存入 Actions 仓库变量 `CHECKIN_RELEASE_PUBLIC_KEY`，供发布构建通过 `vars.CHECKIN_RELEASE_PUBLIC_KEY` 嵌入程序。安装器通过受保护的本机程序导出内置公钥并显示指纹，首次将公钥固定到 `/opt/checkin-hub-rs/.upgrade/release.pub`。可在生成公钥的设备上运行 `usign -F -p release.pub` 对照指纹。缺少内置公钥或公钥与已固定值不一致时，安装会停止。完成首次手动部署后执行：
 
 ```sh
 cd /root/checkin-release
@@ -24,6 +24,8 @@ cd /root/checkin-release
 安装后可在管理面板申请升级。助手通过 root cron 处理请求，只接受同一主次版本系列的更高补丁版本，例如 `0.3.2` 到 `0.3.3`。来源固定为项目官方 GitHub Releases HTTPS 地址，先校验 GitHub 提供的 SHA-256 digest，再用已信任的公钥验证 usign 签名。升级源固定。健康检查失败时，回滚只恢复程序文件，数据库、配置和插件需使用自己的备份恢复。
 
 以 root 执行 `./install-openwrt-update.sh --uninstall` 可移除升级助手和对应 cron 项，保留 procd 服务以及程序、配置、数据、已信任的公钥和升级状态。重新安装时继续使用原账户，或由管理员检查并移走原收件箱后指定新账户。
+
+普通 Linux 的安装步骤见 [systemd 面板升级](docs/systemd-update.md)。
 
 ## 0.3.1 插件网络权限
 
