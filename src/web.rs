@@ -181,6 +181,8 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/notify/test", post(test_notify))
         .route("/api/system/github-proxy", get(get_github_proxy).put(save_github_proxy))
         .route("/api/system/update/check", get(check_update))
+        .route("/api/system/update/status", get(get_update_status))
+        .route("/api/system/update", post(request_update))
         .fallback(static_handler)
         .layer(axum::middleware::from_fn(reject_cross_origin_api_requests))
         .layer(axum::middleware::map_response(|mut response: Response| async move {
@@ -1661,6 +1663,195 @@ async fn save_github_proxy(
     Json(json!({ "ok": true, "proxy": body.proxy.trim() })).into_response()
 }
 
+const UPDATE_REQUEST: &str = "/opt/checkin-hub-rs/.upgrade/inbox/request";
+static UPDATE_REQUEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum UpdateStatus {
+    Disabled,
+    Idle,
+    Pending,
+    Running,
+    Success,
+    Failed,
+    Rollback,
+}
+
+impl UpdateStatus {
+    fn parse(status: &str) -> Option<Self> {
+        match status {
+            "idle" => Some(Self::Idle),
+            "pending" => Some(Self::Pending),
+            "running" => Some(Self::Running),
+            "success" => Some(Self::Success),
+            "failed" => Some(Self::Failed),
+            "rollback" => Some(Self::Rollback),
+            _ => None,
+        }
+    }
+
+    fn enabled(self) -> bool {
+        self != Self::Disabled
+    }
+
+    fn response(self, code: StatusCode) -> Response {
+        (
+            code,
+            Json(json!({
+                "enabled": self.enabled(),
+                "status": self,
+                "current": env!("CARGO_PKG_VERSION"),
+            })),
+        )
+            .into_response()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn installed_update_status() -> UpdateStatus {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    let probe = || -> Option<UpdateStatus> {
+        let uid = unsafe { libc::geteuid() };
+        let bin = Path::new("/opt/checkin-hub-rs/checkin-hub-rs");
+        if uid == 0 || std::env::current_exe().ok()?.as_path() != bin {
+            return None;
+        }
+        for dir in [
+            "/opt",
+            "/opt/checkin-hub-rs",
+            "/opt/checkin-hub-rs/.upgrade",
+        ] {
+            let meta = std::fs::symlink_metadata(dir).ok()?;
+            if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                return None;
+            }
+        }
+        let status = "/opt/checkin-hub-rs/.upgrade/status";
+        for file in [
+            bin,
+            Path::new("/opt/checkin-hub-rs/openwrt-update.sh"),
+            Path::new(status),
+        ] {
+            let meta = std::fs::symlink_metadata(file).ok()?;
+            if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                return None;
+            }
+        }
+        let inbox = std::fs::symlink_metadata("/opt/checkin-hub-rs/.upgrade/inbox").ok()?;
+        if !inbox.is_dir() || inbox.uid() != uid || inbox.mode() & 0o7777 != 0o700 {
+            return None;
+        }
+        let mut value = String::new();
+        std::fs::File::open(status)
+            .ok()?
+            .take(32)
+            .read_to_string(&mut value)
+            .ok()?;
+        let status = UpdateStatus::parse(value.trim())?;
+        if status != UpdateStatus::Running && std::fs::symlink_metadata(UPDATE_REQUEST).is_ok() {
+            return Some(UpdateStatus::Pending);
+        }
+        Some(status)
+    };
+    probe().unwrap_or(UpdateStatus::Disabled)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn installed_update_status() -> UpdateStatus {
+    UpdateStatus::Disabled
+}
+
+async fn get_update_status(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if let Err(err) = verify_auth(&st.db, &headers) {
+        return err.into_response();
+    }
+    installed_update_status().response(StatusCode::OK)
+}
+
+async fn request_update(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(err) = verify_auth(&st.db, &headers) {
+        return err.into_response();
+    }
+    let _guard = UPDATE_REQUEST_LOCK.lock().await;
+    let status = installed_update_status();
+    if !body.is_empty() || uri.query().is_some() {
+        return status.response(StatusCode::BAD_REQUEST);
+    }
+    match status {
+        UpdateStatus::Disabled => status.response(StatusCode::FORBIDDEN),
+        UpdateStatus::Pending | UpdateStatus::Running => status.response(StatusCode::CONFLICT),
+        _ => match std::fs::create_dir(UPDATE_REQUEST) {
+            Ok(()) => UpdateStatus::Pending.response(StatusCode::ACCEPTED),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                installed_update_status().response(StatusCode::CONFLICT)
+            }
+            Err(err) => {
+                tracing::warn!(%err, "无法提交在线升级请求");
+                installed_update_status().response(StatusCode::INTERNAL_SERVER_ERROR)
+            }
+        },
+    }
+}
+
+fn release_version(version: &str) -> Option<[u64; 3]> {
+    let mut parts = version.strip_prefix('v').unwrap_or(version).split('.');
+    let mut number = || {
+        let part = parts.next()?;
+        if (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let version = [number()?, number()?, number()?];
+    parts.next().is_none().then_some(version)
+}
+
+fn release_is_newer(current: &str, latest: &str) -> bool {
+    release_version(current)
+        .zip(release_version(latest))
+        .is_some_and(|(current, latest)| latest > current)
+}
+
+fn release_is_eligible(
+    current: &str,
+    latest: &str,
+    target: &str,
+    assets: &serde_json::Value,
+) -> bool {
+    let eligible_patch = release_version(current)
+        .zip(release_version(latest))
+        .is_some_and(|(current, latest)| latest[..2] == current[..2] && latest[2] > current[2]);
+    let asset_name = format!("checkin-hub-rs-{target}.tar.gz");
+    eligible_patch
+        && assets.as_array().is_some_and(|assets| {
+            assets.iter().any(|asset| {
+                asset["name"].as_str() == Some(asset_name.as_str())
+                    && asset["digest"]
+                        .as_str()
+                        .and_then(|value| value.strip_prefix("sha256:"))
+                        .is_some_and(|digest| {
+                            digest.len() == 64
+                                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+                    && asset["browser_download_url"].as_str().is_some_and(|url| {
+                        reqwest::Url::parse(url)
+                            .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
+                    })
+            })
+        })
+}
+
 async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
@@ -1678,8 +1869,10 @@ async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl In
         Ok(resp) if resp.status().is_success() => {
             let v: serde_json::Value = resp.json().await.unwrap_or_default();
             let latest_tag = v["tag_name"].as_str().unwrap_or("").to_string();
-            let latest_ver = latest_tag.trim_start_matches('v');
-            let has_update = !latest_ver.is_empty() && latest_ver != current;
+            let has_update = release_is_newer(current, &latest_tag);
+            let online_eligible = installed_update_status().enabled()
+                && matches!(std::env::consts::ARCH, "aarch64" | "arm" | "x86_64")
+                && release_is_eligible(current, &latest_tag, target, &v["assets"]);
             let notes = v["body"].as_str().unwrap_or("").to_string();
             let asset_url = v["assets"]
                 .as_array()
@@ -1698,6 +1891,7 @@ async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl In
                 "current": current,
                 "latest": latest_tag,
                 "has_update": has_update,
+                "online_eligible": online_eligible,
                 "target": target,
                 "asset_url": asset_url,
                 "notes": notes,
@@ -1720,6 +1914,32 @@ async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl In
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_release_versions_and_exact_online_asset() {
+        assert!(release_is_newer("0.3.9", "v0.3.10"));
+        assert!(!release_is_newer("0.3.10", "v0.3.9"));
+        assert!(!release_is_newer("0.3.9", "v0.3.9"));
+        assert!(!release_is_newer("0.3.9", "v0.3.10-rc.1"));
+        let target = "aarch64-unknown-linux-musl";
+        let assets = json!([{
+            "name": format!("checkin-hub-rs-{target}.tar.gz"),
+            "digest": format!("sha256:{}", "a".repeat(64)),
+            "browser_download_url": "https://github.com/example/releases/download/v0.3.10/sample.tar.gz",
+        }]);
+        assert!(release_is_eligible("0.3.9", "v0.3.10", target, &assets));
+        assert!(!release_is_eligible("0.3.9", "v0.4.10", target, &assets));
+        assert!(!release_is_eligible(
+            "0.3.9",
+            "v0.3.10",
+            "armv7-unknown-linux-musleabihf",
+            &assets
+        ));
+
+        let mut bad = assets;
+        bad[0]["digest"] = json!("sha256:1234");
+        assert!(!release_is_eligible("0.3.9", "v0.3.10", target, &bad));
+    }
 
     #[test]
     fn approval_requires_every_exact_script_path_and_content() {
@@ -1839,6 +2059,32 @@ mod tests {
         let token = issue_token(&db, "admin");
         headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
         assert!(verify_auth(&db, &headers).is_ok());
+        let update_status = get_update_status(State(state.clone()), headers.clone()).await;
+        assert_eq!(update_status.status(), StatusCode::OK);
+        let update_status = axum::body::to_bytes(update_status.into_body(), 4096)
+            .await
+            .unwrap();
+        let update_status: serde_json::Value = serde_json::from_slice(&update_status).unwrap();
+        assert_eq!(update_status["status"], "disabled");
+        assert_eq!(update_status["enabled"], false);
+        for (uri, body, expected) in [
+            ("/api/system/update", "{}", StatusCode::BAD_REQUEST),
+            (
+                "/api/system/update?version=v0.3.3",
+                "",
+                StatusCode::BAD_REQUEST,
+            ),
+            ("/api/system/update", "", StatusCode::FORBIDDEN),
+        ] {
+            let response = request_update(
+                State(state.clone()),
+                headers.clone(),
+                uri.parse().unwrap(),
+                body.into(),
+            )
+            .await;
+            assert_eq!(response.status(), expected);
+        }
         let content = "// @domains none\nexport function run() {}";
         let save = |approvals| Json(SaveScriptPayload {
             name: "reviewed.js".to_owned(),
