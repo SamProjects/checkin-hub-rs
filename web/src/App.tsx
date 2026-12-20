@@ -82,11 +82,11 @@ type UpdateInfo = {
 const updateStatusText: Record<OnlineUpdateStatus["status"], string> = {
   disabled: "在线升级未启用",
   idle: "等待发起升级",
-  pending: "升级已排队，计划任务通常在约 1 分钟内启动",
+  pending: "升级已排队，升级任务通常在约 1 分钟内启动",
   running: "正在升级，服务可能短暂断开",
   success: "升级完成",
-  failed: "升级失败，请查看 OpenWrt 系统日志",
-  rollback: "升级失败，已回滚，请查看 OpenWrt 系统日志",
+  failed: "升级失败，请查看系统日志",
+  rollback: "升级失败，已回滚，请查看系统日志",
 };
 
 const updateTargetKey = "checkin_hub_update_target";
@@ -225,7 +225,7 @@ export default function App() {
         return;
       }
     }
-    setUpdateMessage("等待超时，尚未确认升级结果。可重新读取升级状态或查看 OpenWrt 系统日志。");
+    setUpdateMessage("等待超时，尚未确认升级结果。可重新读取升级状态或查看系统日志。");
   };
 
   const monitorUpdate = async (target: string | null, request = false) => {
@@ -954,7 +954,7 @@ export default function App() {
                   {onlineUpdate && (
                     <p role="status" className={onlineUpdate.status === "failed" || onlineUpdate.status === "rollback" ? "security-alert" : undefined}>
                       {updateStatusText[onlineUpdate.status]}
-                      {!onlineUpdate.enabled && <>。OpenWrt 设备需由管理员从官方发布包运行一次 <code>install-openwrt-update.sh</code> 启用。</>}
+                      {!onlineUpdate.enabled && <>。管理员可从官方发布包运行对应的安装脚本启用。OpenWrt 使用 <code>install-openwrt-update.sh</code>，采用 systemd 的 Linux 使用 <code>install-systemd-update.sh</code>。在线升级使用程序内置的发布公钥验证更新包。</>}
                     </p>
                   )}
                   {updateMessage && <p role="status">{updateMessage}</p>}

@@ -58,6 +58,8 @@ jobs:
 
       - name: Build release binary (Linux)
         if: matrix.os == 'linux'
+        env:
+          CHECKIN_RELEASE_PUBLIC_KEY: ${{ vars.CHECKIN_RELEASE_PUBLIC_KEY }}
         run: cross build --release --target ${{ matrix.target }}
 
       - name: Build release binary (Windows)
@@ -83,8 +85,10 @@ jobs:
           fi
           exec ./checkin-hub-rs -c config.toml daemon --port 5700
           EOF
-          cp scripts/install-openwrt-update.sh scripts/openwrt-update.sh dist/
-          chmod +x dist/start.sh dist/checkin-hub-rs dist/install-openwrt-update.sh dist/openwrt-update.sh
+          cp scripts/install-openwrt-update.sh scripts/install-systemd-update.sh scripts/openwrt-update.sh dist/
+          mkdir -p dist/docs
+          cp docs/systemd-update.md dist/docs/
+          chmod +x dist/start.sh dist/checkin-hub-rs dist/install-openwrt-update.sh dist/install-systemd-update.sh dist/openwrt-update.sh
           tar -czf checkin-hub-rs-${{ matrix.target }}.tar.gz -C dist .
 
       - name: Package Windows zip
@@ -104,6 +108,87 @@ jobs:
           files: |
             checkin-hub-rs-${{ matrix.target }}.tar.gz
             checkin-hub-rs-${{ matrix.target }}.zip
+
+  sign-linux:
+    name: Sign Linux release packages
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.ref_name }}
+
+    steps:
+      - name: Build pinned OpenWrt usign
+        run: |
+          set -euo pipefail
+          SIGN_DIR="$RUNNER_TEMP/checkin-release-signing"
+          printf '%s\n' "SIGN_DIR=$SIGN_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$SIGN_DIR"
+          cd "$SIGN_DIR"
+          archive=usign-2020-05-23-f1f65026.tar.xz
+          # PKG_MIRROR_HASH from OpenWrt 23.05 package/system/usign/Makefile.
+          curl --fail --silent --show-error --location "https://sources.openwrt.org/$archive" --output "$archive"
+          printf '%s  %s\n' 3f6569a5e63fdfd032976ac0f79d736d3935101ac1b97fb370514b013c5e6bb6 "$archive" | sha256sum --check --strict
+          tar -xf "$archive"
+          cd usign-2020-05-23-f1f65026
+          gcc -O2 -Wall -std=gnu99 ed25519.c edsign.c f25519.c fprime.c sha512.c main.c base64.c -o "$SIGN_DIR/usign"
+
+      - name: Download the three Linux release packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RELEASE_TAG" --dir "$SIGN_DIR" \
+            --pattern checkin-hub-rs-x86_64-unknown-linux-musl.tar.gz \
+            --pattern checkin-hub-rs-aarch64-unknown-linux-musl.tar.gz \
+            --pattern checkin-hub-rs-armv7-unknown-linux-musleabihf.tar.gz
+
+      - name: Sign Linux release packages
+        id: sign
+        env:
+          CHECKIN_RELEASE_SIGNING_KEY: ${{ secrets.CHECKIN_RELEASE_SIGNING_KEY }}
+          CHECKIN_RELEASE_PUBLIC_KEY: ${{ vars.CHECKIN_RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$CHECKIN_RELEASE_SIGNING_KEY" ]]; then
+            echo "::warning::CHECKIN_RELEASE_SIGNING_KEY is missing; Linux release packages remain available for manual updates only."
+            exit 0
+          fi
+
+          if [[ -z "$CHECKIN_RELEASE_PUBLIC_KEY" ]]; then
+            echo "::error::CHECKIN_RELEASE_PUBLIC_KEY must be configured before publishing signatures."
+            exit 1
+          fi
+
+          umask 077
+          cd "$SIGN_DIR"
+          key="$(mktemp)"
+          trap 'rm -f -- "$key" "$SIGN_DIR/message"' EXIT
+          printf '%s\n' "$CHECKIN_RELEASE_SIGNING_KEY" > "$key"
+          unset CHECKIN_RELEASE_SIGNING_KEY
+          printf '%s\n' "$CHECKIN_RELEASE_PUBLIC_KEY" > release.pub
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf; do
+            asset="checkin-hub-rs-$target.tar.gz"
+            checksum="$(sha256sum -- "$asset")"
+            digesthex="${checksum%% *}"
+            printf '%s\n' "checkin-hub-rs $RELEASE_TAG $asset $digesthex" > message
+            ./usign -S -s "$key" -m message -x "$asset.sig"
+            ./usign -V -p release.pub -m message -x "$asset.sig"
+          done
+          echo 'signed=true' >> "$GITHUB_OUTPUT"
+
+      - name: Upload Linux signatures
+        if: steps.sign.outputs.signed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$SIGN_DIR"
+          gh release upload "$RELEASE_TAG" \
+            checkin-hub-rs-x86_64-unknown-linux-musl.tar.gz.sig \
+            checkin-hub-rs-aarch64-unknown-linux-musl.tar.gz.sig \
+            checkin-hub-rs-armv7-unknown-linux-musleabihf.tar.gz.sig
 
   docker:
     name: Build & Push Docker Image

@@ -1,0 +1,2 @@
+[build.env]
+passthrough = ["CHECKIN_RELEASE_PUBLIC_KEY"]
