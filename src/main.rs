@@ -12,6 +12,7 @@ mod vault;
 mod web;
 
 use anyhow::{anyhow, Result};
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use config::AppConfig;
 use db::Database;
@@ -26,6 +27,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "checkin-hub-rs",
     version,
+    arg_required_else_help = true,
     about = "Lightweight unified check-in system in Rust with QuickJS, exec plugins, SQLite, and Web UI"
 )]
 struct Cli {
@@ -38,8 +40,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "UID:GID")]
     run_as: Option<String>,
 
+    /// Print the release verification key embedded in this build.
+    #[arg(long, exclusive = true)]
+    print_update_key: bool,
+
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
@@ -100,21 +106,56 @@ fn load_or_default_config(path: &PathBuf) -> Result<AppConfig> {
     }
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    #[cfg(target_os = "linux")]
-    privilege::apply(cli.run_as.as_deref())?;
-    tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(run(cli))
+fn embedded_update_key(key: Option<&str>) -> Result<(&str, &str)> {
+    let key = key.ok_or_else(|| anyhow!("this build has no embedded update key"))?;
+    let mut lines = key.split_terminator('\n');
+    let comment = lines.next().unwrap_or_default();
+    let public_key = lines.next().unwrap_or_default();
+    let valid_comment = comment
+        .strip_prefix("untrusted comment: ")
+        .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control));
+    let valid_key = public_key.len() == 56
+        && base64::engine::general_purpose::STANDARD
+            .decode(public_key)
+            .is_ok_and(|key| key.len() == 42 && key.starts_with(b"Ed"));
+    anyhow::ensure!(
+        valid_comment && valid_key && lines.next().is_none(),
+        "invalid embedded usign public key"
+    );
+    Ok((comment, public_key))
 }
 
-async fn run(cli: Cli) -> Result<()> {
+fn main() -> Result<()> {
+    let mut cli = Cli::parse();
+    if cli.print_update_key {
+        anyhow::ensure!(
+            cli.command.is_none(),
+            "--print-update-key cannot be used with a command"
+        );
+        let (comment, key) = embedded_update_key(option_env!("CHECKIN_RELEASE_PUBLIC_KEY"))?;
+        println!("{comment}\n{key}");
+        return Ok(());
+    }
+    let command = cli
+        .command
+        .take()
+        .ok_or_else(|| anyhow!("a subcommand is required"))?;
+    #[cfg(target_os = "linux")]
+    privilege::apply(cli.run_as.as_deref())?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(cli, command))
+}
+
+async fn run(cli: Cli, command: Commands) -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
 
-    match cli.command {
+    match command {
         Commands::Init => {
             if cli.config.exists() {
                 return Err(anyhow!(
@@ -252,5 +293,39 @@ async fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod update_key_tests {
+    use super::*;
+
+    #[test]
+    fn print_update_key_is_a_standalone_flag() {
+        let cli = Cli::try_parse_from(["checkin-hub-rs", "--print-update-key"]).unwrap();
+        assert!(cli.print_update_key && cli.command.is_none());
+        assert!(Cli::try_parse_from(["checkin-hub-rs", "--print-update-key", "key"]).is_err());
+        assert!(
+            Cli::try_parse_from(["checkin-hub-rs", "--print-update-key", "--config", "key"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["checkin-hub-rs"]).is_err());
+    }
+
+    #[test]
+    fn requires_two_line_usign_ed25519_public_key() {
+        let mut payload = [0; 42];
+        payload[..2].copy_from_slice(b"Ed");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+        let valid = format!("untrusted comment: release\n{encoded}\n");
+        assert_eq!(
+            embedded_update_key(Some(&valid)).unwrap(),
+            ("untrusted comment: release", encoded.as_str())
+        );
+        assert!(embedded_update_key(None).is_err());
+        assert!(embedded_update_key(Some(&format!("{valid}extra\n"))).is_err());
+        assert!(embedded_update_key(Some(&format!("invalid comment\n{encoded}"))).is_err());
+        assert!(embedded_update_key(Some(&valid.replace("RW", "AA"))).is_err());
     }
 }
