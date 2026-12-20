@@ -1734,6 +1734,7 @@ fn installed_update_status() -> UpdateStatus {
         for file in [
             bin,
             Path::new("/opt/checkin-hub-rs/openwrt-update.sh"),
+            Path::new("/opt/checkin-hub-rs/.upgrade/release.pub"),
             Path::new(status),
         ] {
             let meta = std::fs::symlink_metadata(file).ok()?;
@@ -1833,10 +1834,20 @@ fn release_is_eligible(
         .zip(release_version(latest))
         .is_some_and(|(current, latest)| latest[..2] == current[..2] && latest[2] > current[2]);
     let asset_name = format!("checkin-hub-rs-{target}.tar.gz");
+    let signature_name = format!("{asset_name}.sig");
+    let has_https_download = |asset: &serde_json::Value| {
+        asset["browser_download_url"].as_str().is_some_and(|url| {
+            reqwest::Url::parse(url)
+                .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
+        })
+    };
     eligible_patch
         && assets.as_array().is_some_and(|assets| {
             assets.iter().any(|asset| {
+                asset["name"].as_str() == Some(signature_name.as_str()) && has_https_download(asset)
+            }) && assets.iter().any(|asset| {
                 asset["name"].as_str() == Some(asset_name.as_str())
+                    && has_https_download(asset)
                     && asset["digest"]
                         .as_str()
                         .and_then(|value| value.strip_prefix("sha256:"))
@@ -1844,10 +1855,6 @@ fn release_is_eligible(
                             digest.len() == 64
                                 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
                         })
-                    && asset["browser_download_url"].as_str().is_some_and(|url| {
-                        reqwest::Url::parse(url)
-                            .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
-                    })
             })
         })
 }
@@ -1926,6 +1933,9 @@ mod tests {
             "name": format!("checkin-hub-rs-{target}.tar.gz"),
             "digest": format!("sha256:{}", "a".repeat(64)),
             "browser_download_url": "https://github.com/example/releases/download/v0.3.10/sample.tar.gz",
+        }, {
+            "name": format!("checkin-hub-rs-{target}.tar.gz.sig"),
+            "browser_download_url": "https://github.com/example/releases/download/v0.3.10/sample.tar.gz.sig",
         }]);
         assert!(release_is_eligible("0.3.9", "v0.3.10", target, &assets));
         assert!(!release_is_eligible("0.3.9", "v0.4.10", target, &assets));
@@ -1935,6 +1945,12 @@ mod tests {
             "armv7-unknown-linux-musleabihf",
             &assets
         ));
+
+        let unsigned = json!([assets[0]]);
+        assert!(!release_is_eligible("0.3.9", "v0.3.10", target, &unsigned));
+        let mut wrong_signature = assets.clone();
+        wrong_signature[1]["name"] = json!("checkin-hub-rs-x86_64-unknown-linux-musl.tar.gz.sig");
+        assert!(!release_is_eligible("0.3.9", "v0.3.10", target, &wrong_signature));
 
         let mut bad = assets;
         bad[0]["digest"] = json!("sha256:1234");
