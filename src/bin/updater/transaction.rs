@@ -1,0 +1,407 @@
+use super::download;
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const INSTALL_ROOT: &str = "/opt/checkin-hub-rs";
+const RESTART: u8 = 42;
+const RESTART_ROLLBACK: u8 = 43;
+
+#[derive(Serialize, Deserialize)]
+enum Journal {
+    Preparing,
+    Switching { current: String, next: String },
+}
+
+struct Installation {
+    bin: PathBuf,
+    work: PathBuf,
+    request: PathBuf,
+}
+
+fn directory(path: &Path, owner: u32, mode: u32) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_dir() && meta.uid() == owner && meta.mode() & 0o7777 == mode,
+        "unsafe directory: {}",
+        path.display()
+    );
+    Ok(meta)
+}
+
+fn regular(path: &Path, owner: u32, mode: u32) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && meta.uid() == owner && meta.mode() & 0o7777 == mode,
+        "unsafe file: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn read_small(path: &Path) -> Result<String> {
+    let mut value = String::new();
+    File::open(path)?.take(1025).read_to_string(&mut value)?;
+    ensure!(value.len() <= 1024, "upgrade state exceeds size limit");
+    Ok(value)
+}
+
+fn version(value: &str) -> Result<[u32; 3]> {
+    let parts = value
+        .split('.')
+        .map(|part| {
+            ensure!(
+                !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()),
+                "invalid version"
+            );
+            ensure!(part.len() == 1 || !part.starts_with('0'), "invalid version");
+            Ok(part.parse::<u32>()?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    parts
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid version"))
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl Installation {
+    fn open(root: &Path) -> Result<Self> {
+        // SAFETY: geteuid and getegid have no arguments or memory effects.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        for ancestor in root.ancestors().filter(|path| !path.as_os_str().is_empty()) {
+            let meta = fs::symlink_metadata(ancestor)?;
+            ensure!(
+                meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o022 == 0,
+                "unsafe installation path: {}",
+                ancestor.display()
+            );
+        }
+        let bin = root.join("bin");
+        let bin_meta = directory(&bin, uid, 0o755)?;
+        let work = bin.join(".work");
+        match fs::create_dir(&work) {
+            Ok(()) => fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        ensure!(
+            directory(&work, uid, 0o700)?.dev() == bin_meta.dev(),
+            "upgrade work directory must share the binary filesystem"
+        );
+        let shared = root.join(".upgrade");
+        directory(&shared, 0, 0o755)?;
+        let inbox = shared.join("inbox");
+        let meta = fs::symlink_metadata(&inbox)?;
+        ensure!(
+            meta.is_dir()
+                && meta.uid() != 0
+                && meta.uid() != uid
+                && meta.gid() == gid
+                && meta.mode() & 0o7777 == 0o770,
+            "unsafe upgrade inbox"
+        );
+        regular(&bin.join("checkin-hub-rs"), uid, 0o755)?;
+        regular(&bin.join("status"), uid, 0o644)?;
+        regular(&bin.join("version"), uid, 0o644)?;
+        Ok(Self {
+            bin,
+            work,
+            request: inbox.join("request"),
+        })
+    }
+
+    fn lock(&self) -> Result<Option<File>> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.work.join("lock"))?;
+        // SAFETY: the File owns an open descriptor until the returned guard drops.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(file));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        Err(error.into())
+    }
+
+    fn publish(&self, target: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+        let temp = self.work.join("publish");
+        remove_if_present(&temp)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        file.sync_all()?;
+        fs::rename(&temp, target)?;
+        sync_dir(target.parent().context("missing file parent")?)?;
+        Ok(())
+    }
+
+    fn status(&self, value: &str) -> Result<()> {
+        self.publish(
+            &self.bin.join("status"),
+            format!("{value}\n").as_bytes(),
+            0o644,
+        )
+    }
+
+    fn save_version(&self, value: &str) -> Result<()> {
+        self.publish(
+            &self.bin.join("version"),
+            format!("{value}\n").as_bytes(),
+            0o644,
+        )
+    }
+
+    fn journal(&self) -> Result<Option<Journal>> {
+        let path = self.work.join("transaction");
+        match read_small(&path) {
+            Ok(state) => Ok(Some(serde_json::from_str(&state)?)),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn save_journal(&self, journal: &Journal) -> Result<()> {
+        self.publish(
+            &self.work.join("transaction"),
+            &serde_json::to_vec(journal)?,
+            0o600,
+        )
+    }
+
+    fn cleanup(&self) -> Result<()> {
+        remove_if_present(&self.work.join("transaction"))?;
+        sync_dir(&self.work)?;
+        for name in ["backup", "program", "restore"] {
+            remove_if_present(&self.work.join(name))?;
+        }
+        Ok(())
+    }
+
+    fn rollback(&self, journal: &Journal) -> Result<u8> {
+        if let Journal::Switching { current, .. } = journal {
+            version(current)?;
+            let restore = self.work.join("restore");
+            remove_if_present(&restore)?;
+            fs::hard_link(self.work.join("backup"), &restore)?;
+            fs::rename(restore, self.bin.join("checkin-hub-rs"))?;
+            sync_dir(&self.bin)?;
+            self.save_version(current)?;
+        }
+        self.status("rollback")?;
+        self.cleanup()?;
+        Ok(RESTART_ROLLBACK)
+    }
+
+    async fn apply(&self) -> Result<u8> {
+        if let Some(journal) = self.journal()? {
+            return self.rollback(&journal);
+        }
+        match fs::symlink_metadata(&self.request) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(0),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        }
+
+        self.cleanup()?;
+        self.save_journal(&Journal::Preparing)?;
+        let result = self.prepare().await;
+        if let Err(error) = result {
+            if let Some(journal @ Journal::Switching { .. }) = self.journal()? {
+                eprintln!("checkin-updater: upgrade rolled back: {error:#}");
+                return self.rollback(&journal);
+            }
+            self.status("failed")?;
+            self.cleanup()?;
+            return Err(error);
+        }
+        result
+    }
+
+    async fn prepare(&self) -> Result<u8> {
+        self.status("running")?;
+        // Removing a directory never follows a symlink and fails if it contains files.
+        fs::remove_dir(&self.request).context("cannot consume empty upgrade request")?;
+        let saved = read_small(&self.bin.join("version"))?;
+        let current = saved.strip_suffix('\n').unwrap_or(&saved);
+        let old = version(current)?;
+        let program = self.work.join("program");
+        let Some(next) = download::fetch(current, &program).await? else {
+            self.status("idle")?;
+            self.cleanup()?;
+            return Ok(0);
+        };
+        let new = version(&next)?;
+        ensure!(
+            old[..2] == new[..2] && old[2] < new[2],
+            "release is not a newer patch"
+        );
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+        File::open(&program)?.sync_all()?;
+        fs::hard_link(self.bin.join("checkin-hub-rs"), self.work.join("backup"))?;
+        sync_dir(&self.work)?;
+        self.save_journal(&Journal::Switching {
+            current: current.to_owned(),
+            next,
+        })?;
+        fs::rename(program, self.bin.join("checkin-hub-rs"))?;
+        sync_dir(&self.bin)?;
+        Ok(RESTART)
+    }
+
+    async fn verify(&self) -> Result<u8> {
+        let Some(journal) = self.journal()? else {
+            return Ok(0);
+        };
+        if let Journal::Switching { next, .. } = &journal {
+            version(next)?;
+            if healthy(next).await.unwrap_or(false) {
+                self.save_version(next)?;
+                self.status("success")?;
+                self.cleanup()?;
+                return Ok(0);
+            }
+        }
+        self.rollback(&journal)
+    }
+}
+
+async fn healthy(expected: &str) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Health {
+        version: String,
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    for attempt in 0..10 {
+        let response = async {
+            let mut response = client
+                .get("http://127.0.0.1:5700/api/auth/status")
+                .send()
+                .await?
+                .error_for_status()?;
+            ensure!(
+                response.status().is_success(),
+                "unexpected health status code"
+            );
+            let mut json = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                ensure!(
+                    json.len() + chunk.len() <= 8192,
+                    "oversized health response"
+                );
+                json.extend_from_slice(&chunk);
+            }
+            Ok::<Health, anyhow::Error>(serde_json::from_slice(&json)?)
+        }
+        .await;
+        if response.is_ok_and(|health| health.version == expected) {
+            return Ok(true);
+        }
+        if attempt < 9 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    Ok(false)
+}
+
+pub async fn run(command: &str) -> Result<u8> {
+    let installation = Installation::open(Path::new(INSTALL_ROOT))?;
+    let Some(_lock) = installation.lock()? else {
+        return Ok(0);
+    };
+    match command {
+        "apply" => installation.apply().await,
+        "verify" => installation.verify().await,
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_replacement_recovers_program_and_version_once() -> Result<()> {
+        let bin =
+            std::env::temp_dir().join(format!("checkin-transaction-{}", rand::random::<u64>()));
+        let work = bin.join(".work");
+        fs::create_dir_all(&work)?;
+        let install = Installation {
+            bin: bin.clone(),
+            work,
+            request: bin.join("request"),
+        };
+        let result = (|| -> Result<()> {
+            fs::write(install.work.join("backup"), b"old executable")?;
+            fs::write(bin.join("checkin-hub-rs"), b"new executable")?;
+            install.save_version("1.2.4")?;
+            install.save_journal(&Journal::Switching {
+                current: "1.2.3".to_owned(),
+                next: "1.2.4".to_owned(),
+            })?;
+
+            let pending = install.journal()?.unwrap();
+            assert_eq!(install.rollback(&pending)?, RESTART_ROLLBACK);
+            assert_eq!(fs::read(bin.join("checkin-hub-rs"))?, b"old executable");
+            assert_eq!(read_small(&bin.join("version"))?, "1.2.3\n");
+            assert_eq!(read_small(&bin.join("status"))?, "rollback\n");
+            assert!(install.journal()?.is_none());
+            assert!(!install.work.join("backup").exists());
+            Ok(())
+        })();
+        fs::remove_dir_all(bin)?;
+        result
+    }
+
+    #[test]
+    fn stable_version_requires_three_canonical_numeric_components() {
+        assert_eq!(version("1.2.3").unwrap(), [1, 2, 3]);
+        for invalid in [
+            "v1.2.3",
+            "1.2.03",
+            "1.2.3-rc",
+            "1.2.3.4",
+            "1.2.",
+            "1.2.4294967296",
+        ] {
+            assert!(version(invalid).is_err());
+        }
+    }
+}
