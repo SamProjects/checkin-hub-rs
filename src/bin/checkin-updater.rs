@@ -30,7 +30,10 @@ fn run() -> anyhow::Result<u8> {
             let _: std::net::IpAddr = host.parse()?;
             privilege::apply(Some(ids))?;
         }
-        _ => bail!("usage: checkin-updater start UID:GID [IP] | apply UID:GID | verify UID:GID"),
+        [command, ids, _] if command == "ready" => {
+            privilege::apply(Some(ids))?;
+        }
+        _ => bail!("usage: checkin-updater start UID:GID [IP] | apply UID:GID | verify UID:GID | ready UID:GID EXPECTED_VERSION"),
     }
 
     // SAFETY: getuid reads the process identity without using raw pointers.
@@ -57,6 +60,10 @@ fn run() -> anyhow::Result<u8> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    if args[0] == "ready" {
+        runtime.block_on(transaction::ready(&args[2]))?;
+        return Ok(0);
+    }
     runtime.block_on(transaction::run(&args[0]))
 }
 

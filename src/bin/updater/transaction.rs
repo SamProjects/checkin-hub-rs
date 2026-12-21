@@ -341,6 +341,15 @@ async fn healthy(expected: &str) -> Result<bool> {
     Ok(false)
 }
 
+pub async fn ready(expected: &str) -> Result<()> {
+    version(expected)?;
+    ensure!(
+        healthy(expected).await?,
+        "service did not report the expected healthy version"
+    );
+    Ok(())
+}
+
 pub async fn run(command: &str) -> Result<u8> {
     let installation = Installation::open(Path::new(INSTALL_ROOT))?;
     let Some(_lock) = installation.lock()? else {
