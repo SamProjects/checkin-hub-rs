@@ -63,9 +63,9 @@ class IsolatedUpdateTest(unittest.TestCase):
             '[global]\ndata_dir = "data"\nplugins_dir = "plugins"\n'
         )
 
-    def updater(self, action, identity=UPDATER):
+    def updater(self, action, identity=UPDATER, *args):
         return subprocess.run(
-            [UPDATER_BINARY, action, ids(identity)],
+            [UPDATER_BINARY, action, ids(identity), *args],
             capture_output=True,
             text=True,
             timeout=30,
@@ -148,6 +148,8 @@ class IsolatedUpdateTest(unittest.TestCase):
                         time.sleep(0.1)
                 else:
                     self.fail("daemon failed to become healthy")
+                ready = self.updater("ready", SERVICE, version)
+                self.assertEqual(ready.returncode, 0, ready)
                 result = self.updater("verify")
                 self.assertEqual(result.returncode, 0, result)
                 self.assertEqual((BIN / "version").read_text().strip(), version)
