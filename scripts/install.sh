@@ -93,6 +93,15 @@ free_ids() {
         fi
         [ -z "$line" ] || return 1
     done
+    # A daemon can use numeric IDs even when no account record exists.
+    ! awk -v uid="${1%:*}" -v gid="${1#*:}" '
+        $1 == "Uid:" || $1 == "Gid:" {
+            id = ($1 == "Uid:" ? uid : gid)
+            for (i = 2; i <= NF; i++) {
+                if ($i == id) { print; exit }
+            }
+        }
+    ' /proc/[0-9]*/status 2>/dev/null | grep -q .
 }
 
 choose_ids() {
