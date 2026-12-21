@@ -69,7 +69,10 @@ service_ids=$1
 updater_ids=$2
 host=${3:-0.0.0.0}
 valid_ids "$service_ids" && valid_ids "$updater_ids" || die 'UID 和 GID 须为非零数字。'
-case "$host" in *[!0-9A-Fa-f:.]*) die '监听地址须为 IPv4 或 IPv6 地址。' ;; esac
+case "$host" in
+    0.0.0.0|127.0.0.1) ;;
+    *) die '为确保回环健康检查可用，监听地址须为 0.0.0.0 或 127.0.0.1。' ;;
+esac
 [ "${service_ids%:*}" != "${updater_ids%:*}" ] &&
     [ "${service_ids#*:}" != "${updater_ids#*:}" ] || die '应用和升级须使用独立账户及组。'
 
@@ -80,6 +83,17 @@ for file in "$updater" "$trigger"; do
     trusted_file "$file"
     [ "$(stat -c %a "$file")" = 755 ] || die "文件权限须为 0755：$file"
 done
+
+updater_version=$("$updater" --version 8>&- 9>&-) || die '无法读取升级器版本。'
+expected_version=${updater_version#checkin-updater }
+[ "$updater_version" = "checkin-updater $expected_version" ] &&
+    printf '%s\n' "$expected_version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' ||
+    die '升级器未报告有效的发行版本。'
+
+check_ready() {
+    "$updater" ready "$service_ids" "$expected_version" 8>&- 9>&- ||
+        die "新服务未通过回环健康检查（预期版本 $expected_version），正在恢复旧服务配置。"
+}
 
 # 与旧版 root 升级器及当前触发器互斥，迁移期间禁止处理升级请求。
 trigger_lock=$app/.update-trigger.lock
@@ -192,9 +206,11 @@ SERVICE
     mv -f "$backup/new-primary" "$primary"
     mv -f "$backup/new-cron" "$cron"
     "$primary" enable 8>&- 9>&-
-    "$primary" start 8>&- 9>&-
-    sleep 1
-    "$primary" running 8>&- 9>&-
+    "$primary" start 8>&- 9>&- ||
+        die 'procd 无法启动新服务，正在恢复旧服务配置。'
+    check_ready
+    "$primary" running 8>&- 9>&- ||
+        die 'procd 未报告新服务正在运行，正在恢复旧服务配置。'
     /etc/init.d/cron restart 8>&- 9>&-
 else
     backup_file "$update_service"
@@ -247,9 +263,11 @@ TIMER
     mv -f "$backup/new-service" "$update_service"
     mv -f "$backup/new-timer" "$update_timer"
     "$systemctl" daemon-reload 8>&- 9>&-
-    "$systemctl" enable --now "$name.service" 8>&- 9>&-
-    sleep 1
-    "$systemctl" is-active --quiet "$name.service" 8>&- 9>&-
+    "$systemctl" enable --now "$name.service" 8>&- 9>&- ||
+        die 'systemd 无法启动新服务，正在恢复旧服务配置。'
+    check_ready
+    "$systemctl" is-active --quiet "$name.service" 8>&- 9>&- ||
+        die 'systemd 未报告新服务正在运行，正在恢复旧服务配置。'
     "$systemctl" enable --now "$update.timer" 8>&- 9>&-
 fi
 if [ -f "$backup/${primary##*/}" ]; then
