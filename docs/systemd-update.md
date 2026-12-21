@@ -1,42 +1,33 @@
-# 在 Linux systemd 上启用面板升级
+# 在 Linux systemd 上安装与启用面板升级
 
-主程序应已安装在 `/opt/checkin-hub-rs/checkin-hub-rs`，并由现有的
-`/etc/systemd/system/checkin-hub-rs.service` 启动。服务应使用非 root
-账户运行，健康检查地址须可从本机访问
-`http://127.0.0.1:5700/api/auth/status`。升级助手会通过 systemd 重启该服务。
-
-安装前请准备 `/usr/bin/jq`、`usign`、`curl`、`flock`、`sha256sum`、
-`tar`、`timeout`、`sync` 和 `logger`。将同一发行版本的
-`install-systemd-update.sh` 和 `openwrt-update.sh` 放在同一受
-root 控制且其他用户不可写的目录。程序、服务文件和安装路径须由
-`root:root` 所有，并且其他用户不可写。
+从官方发布页下载对应架构的 Linux 包，以 root 在私有目录解压，例如 /root/checkin-release。新部署在解压目录运行：
 
 ```sh
-sudo ./install-systemd-update.sh
+sudo ./install.sh
 ```
 
-收件箱默认使用 UID 和 GID `10001:10001`。如果应用服务运行账户不同，
-将实际的数字 UID 和 GID 作为参数传入。
+安装器将面板放在 `/opt/checkin-hub-rs/bin/checkin-hub-rs`，将
+`checkin-updater` 放在 `/opt/checkin-hub-rs`，并注册 systemd 服务和升级定时器。
+面板与升级器使用不同的非 root UID 和 GID。面板只向升级收件箱写入请求，
+升级器校验官方发布签名后更新面板程序。默认监听 5700 端口，仅需本机访问时可添加
+`--host 127.0.0.1`。
 
 ```sh
-sudo ./install-systemd-update.sh 10002 10002
-```
-
-安装器从当前程序的 `--print-update-key` 读取发行公钥，用 `usign -F`
-验证并显示指纹。首次安装将公钥固定到
-`/opt/checkin-hub-rs/.upgrade/release.pub`。已有公钥与程序公钥不同时会中止安装。
-
-`checkin-hub-rs-update.timer` 每分钟触发独立的 oneshot 服务。升级助手
-读取面板提交的请求，并在断电重启后检查未完成的事务。可查看定时器和执行日志。
-
-```sh
+systemctl status checkin-hub-rs.service
 systemctl list-timers checkin-hub-rs-update.timer
 journalctl -u checkin-hub-rs-update.service
 ```
 
-卸载时停用定时器并删除升级助手和升级服务定义。应用服务、已固定的公钥、
-收件箱及状态保留。如果有升级正在执行或事务尚未恢复，安装器会提示稍后重试。
+## 从旧版迁移
 
-```sh
-sudo ./install-systemd-update.sh --uninstall
-```
+迁移前停止旧服务，备份配置、完整数据目录和插件。旧版单程序布局使用
+`/opt/checkin-hub-rs/checkin-hub-rs` 和 `install-systemd-update.sh`
+部署的升级助手，已安装的助手仍可使用原流程。首次改用双程序布局时，请由管理员在新发布包解压目录手动运行
+`sudo ./install.sh`，以注册两个独立身份并更新服务定义。现有配置及其路径保留。
+配置指定的数据和插件目录应归同一非 root UID/GID 所有，权限为 0700。
+如需指定账户 ID，可加 `--service-ids UID:GID --update-ids UID:GID`，
+使用两组不同且未被其他服务占用的数字。
+
+迁移后检查面板能读取已有数据、执行插件，并在「设置 → 更新与代理」读取升级状态。
+升级器只接受符合版本要求且通过内置公钥验签的官方安装包。
+如果仍使用旧版布局，旧助手的管理和卸载应使用原安装脚本。

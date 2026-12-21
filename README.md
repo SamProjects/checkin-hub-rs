@@ -2,30 +2,35 @@
 
 用 Rust 写的轻量签到调度工具，打算用来替代青龙面板，主要跑在 ARMv7 OpenWrt 软路由和 Linux 服务器上。
 
-## OpenWrt 面板升级
+## Linux 安装与面板升级
 
-首次须由管理员手动安装支持面板升级的 Linux 发布包。以 root 将对应架构的官方包解压到受保护目录，例如 `/root/checkin-release`。将主程序安装到 `/opt/checkin-hub-rs/checkin-hub-rs`，并在同一目录准备原有的 `config.toml`。新部署可从 `config.example.toml` 开始。安装目录和配置须由 root 拥有，服务账户须能读取配置及写入配置指定的数据和插件目录。保留已有数据和配置的备份。
+OpenWrt 和使用 systemd 的 Linux 可从官方发布页下载对应架构的包。首次安装或迁移前，请停止旧服务并备份配置、完整数据目录（含 `secrets.key`）和插件。在 root 的私有目录中解压安装包，例如 /root/checkin-release，再以 root 在解压目录执行：
 
-确保系统提供 `curl`、`jsonfilter`、`sha256sum`、`tar`、`flock`、`timeout` 和 `usign`。升级助手复用现有的 `/etc/init.d/checkin-hub-rs` procd 服务。该服务须运行 `/opt/checkin-hub-rs/checkin-hub-rs`，使用 `--run-as 10001:10001` 并监听可从路由器本机访问的 5700 端口。程序和服务脚本须由 root 所有，禁止其他账户写入。发布者在自己可信的设备上生成 usign 签名密钥：
+```sh
+./install.sh
+```
+
+安装器在 `/opt/checkin-hub-rs` 放置程序并注册本机服务。面板和升级器使用两组独立的非 root UID/GID。面板可写配置指定的数据与插件目录，升级器可更新 `bin/checkin-hub-rs`，程序通过升级收件箱传递请求。默认监听 `0.0.0.0:5700`。需要仅本机访问时使用 `./install.sh --host 127.0.0.1`。没有 root 权限或只需手动运行时，使用 `./install.sh --manual` 初始化配置，再以普通用户执行：
+
+```sh
+./checkin-hub-rs -c config.toml daemon --host 127.0.0.1 --port 5700
+```
+
+旧版单程序安装可以继续使用已部署的升级助手。首次迁移到双程序方案须由管理员手动运行新包的 `install.sh`，以便配置独立身份和替换服务定义。安装器保留现有配置和数据，会复用已有的数据与插件目录所有权；两个目录须归同一非 root UID/GID 所有，权限为 0700。需要指定独立账户 ID 时使用 `--service-ids UID:GID --update-ids UID:GID`。systemd 的详细步骤见 [systemd 面板升级](docs/systemd-update.md)。
+
+安装后可在管理面板申请同一主次版本系列的补丁升级。升级器从官方 GitHub Releases 下载对应架构的包，用程序内置的发布公钥验证签名。健康检查失败回滚程序时，配置、数据库和插件仍需按需从备份恢复。
+
+### 发布签名
+
+发布者可在可信设备上生成 usign 密钥：
 
 ```sh
 usign -G -s release.sec -p release.pub
 ```
 
-将 `release.sec` 的全文存入本人可信 GitHub 仓库的 Actions secret `CHECKIN_RELEASE_SIGNING_KEY`，将 `release.pub` 的全文存入 Actions secret `CHECKIN_RELEASE_PUBLIC_KEY`。未设置同名 secret 时，发布流程使用 Actions 仓库变量 `CHECKIN_RELEASE_PUBLIC_KEY`。公钥配置须保留原有的两行。Linux 标签发布会在打包时验证公钥已嵌入二进制，公钥缺失或校验失败时停止上传 Linux 包。签名作业缺少私钥或验签失败时会报错并停止上传签名。安装器通过受保护的本机程序导出内置公钥并显示指纹，首次将公钥固定到 `/opt/checkin-hub-rs/.upgrade/release.pub`。可在生成公钥的设备上运行 `usign -F -p release.pub` 对照指纹。缺少内置公钥或公钥与已固定值不一致时，安装会停止。完成首次手动部署后执行：
+将 `release.sec` 全文存入 Actions Secret `CHECKIN_RELEASE_SIGNING_KEY`，将 `release.pub` 两行全文存入 Actions Secret `CHECKIN_RELEASE_PUBLIC_KEY`。未设置同名公钥 Secret 时使用 Actions 仓库变量 `CHECKIN_RELEASE_PUBLIC_KEY`。Linux 标签发布在上传前核对两个二进制均已嵌入公钥。签名作业核对本次构建产物摘要，签名后使用同一公钥验签；缺少私钥或验签失败会停止上传签名。
 
-```sh
-cd /root/checkin-release
-./install-openwrt-update.sh
-```
-
-脚本按 `10001:10001` 创建升级收件箱。若现有 procd 服务使用其他 UID 和 GID，运行 `./install-openwrt-update.sh UID GID` 并填入相同的数字。
-
-安装后可在管理面板申请升级。助手通过 root cron 处理请求，只接受同一主次版本系列的更高补丁版本，例如 `0.3.2` 到 `0.3.3`。来源固定为项目官方 GitHub Releases HTTPS 地址，先校验 GitHub 提供的 SHA-256 digest，再用已信任的公钥验证 usign 签名。升级源固定。健康检查失败时，回滚只恢复程序文件，数据库、配置和插件需使用自己的备份恢复。
-
-以 root 执行 `./install-openwrt-update.sh --uninstall` 可移除升级助手和对应 cron 项，保留 procd 服务以及程序、配置、数据、已信任的公钥和升级状态。重新安装时继续使用原账户，或由管理员检查并移走原收件箱后指定新账户。
-
-普通 Linux 的安装步骤见 [systemd 面板升级](docs/systemd-update.md)。
+本地编译可运行 `cargo build --release`，Linux 产物为 `target/release/checkin-hub-rs` 和 `target/release/checkin-updater`。自行发布时须在构建环境设置同一份公钥并用对应私钥签署发布包，方可使用面板升级。
 
 ## 0.3.1 插件网络权限
 

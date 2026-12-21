@@ -954,7 +954,7 @@ export default function App() {
                   {onlineUpdate && (
                     <p role="status" className={onlineUpdate.status === "failed" || onlineUpdate.status === "rollback" ? "security-alert" : undefined}>
                       {updateStatusText[onlineUpdate.status]}
-                      {!onlineUpdate.enabled && <>。管理员可从官方发布包运行对应的安装脚本启用。OpenWrt 使用 <code>install-openwrt-update.sh</code>，采用 systemd 的 Linux 使用 <code>install-systemd-update.sh</code>。在线升级使用程序内置的发布公钥验证更新包。</>}
+                      {!onlineUpdate.enabled && <>。新部署请由管理员使用官方 Linux 发布包中的 <code>install.sh</code> 安装并注册服务。已有旧版升级助手的部署可继续使用。升级程序使用内置的发布公钥验证更新包。</>}
                     </p>
                   )}
                   {updateMessage && <p role="status">{updateMessage}</p>}

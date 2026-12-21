@@ -72,7 +72,7 @@ jobs:
             exit 1
           fi
           export CHECKIN_RELEASE_PUBLIC_KEY
-          cross build --release --target ${{ matrix.target }}
+          cross build --release --bins --target ${{ matrix.target }}
 
       - name: Build release binary (Windows)
         if: matrix.os == 'windows'
@@ -88,12 +88,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/checkin-hub-rs dist/
+          cp target/${{ matrix.target }}/release/{checkin-hub-rs,checkin-updater} dist/
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             key_line="$(printf '%s\n' "$CHECKIN_RELEASE_PUBLIC_KEY" | sed -n '2{s/\r$//;p;}')"
             if [[ ! "$key_line" =~ ^[A-Za-z0-9+/]{56}$ ]] ||
-                ! grep -aFq -- "$key_line" dist/checkin-hub-rs; then
-              echo "::error::Linux release binary does not contain the configured usign public key."
+                ! grep -aFq -- "$key_line" dist/checkin-hub-rs ||
+                ! grep -aFq -- "$key_line" dist/checkin-updater; then
+              echo "::error::Both Linux release binaries must contain the configured usign public key."
               exit 1
             fi
           fi
@@ -108,11 +109,11 @@ jobs:
           fi
           exec ./checkin-hub-rs -c config.toml daemon --port 5700
           EOF
-          cp scripts/install-openwrt-update.sh scripts/install-systemd-update.sh scripts/openwrt-update.sh dist/
+          cp scripts/{install,register-services,update-trigger,install-openwrt-update,install-systemd-update,openwrt-update}.sh dist/
           mkdir -p dist/docs
           cp docs/systemd-update.md dist/docs/
-          chmod +x dist/start.sh dist/checkin-hub-rs dist/install-openwrt-update.sh dist/install-systemd-update.sh dist/openwrt-update.sh
-          tar -czf checkin-hub-rs-${{ matrix.target }}.tar.gz -C dist .
+          chmod +x dist/*.sh dist/checkin-hub-rs dist/checkin-updater
+          tar --owner=0 --group=0 --numeric-owner -czf checkin-hub-rs-${{ matrix.target }}.tar.gz -C dist .
 
       - name: Package Windows zip
         if: matrix.os == 'windows'

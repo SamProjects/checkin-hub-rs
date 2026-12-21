@@ -1710,53 +1710,107 @@ impl UpdateStatus {
 
 #[cfg(target_os = "linux")]
 fn installed_update_status() -> UpdateStatus {
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
+    use std::fs::{self, OpenOptions};
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
     let probe = || -> Option<UpdateStatus> {
         let uid = unsafe { libc::geteuid() };
-        let bin = Path::new("/opt/checkin-hub-rs/checkin-hub-rs");
-        if uid == 0 || std::env::current_exe().ok()?.as_path() != bin {
+        let gid = unsafe { libc::getegid() };
+        let exe = std::env::current_exe().ok()?;
+        let root = Path::new("/opt/checkin-hub-rs");
+        let legacy_bin = root.join("checkin-hub-rs");
+        let bin_dir = root.join("bin");
+        let panel_bin = bin_dir.join("checkin-hub-rs");
+        if uid == 0 || (exe != legacy_bin && exe != panel_bin) {
             return None;
         }
-        for dir in [
-            "/opt",
-            "/opt/checkin-hub-rs",
-            "/opt/checkin-hub-rs/.upgrade",
-        ] {
-            let meta = std::fs::symlink_metadata(dir).ok()?;
+
+        let upgrade_dir = root.join(".upgrade");
+        for dir in [Path::new("/opt"), &root, &upgrade_dir] {
+            let meta = fs::symlink_metadata(dir).ok()?;
             if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
                 return None;
             }
         }
-        let status = "/opt/checkin-hub-rs/.upgrade/status";
-        for file in [
-            bin,
-            Path::new("/opt/checkin-hub-rs/openwrt-update.sh"),
-            Path::new("/opt/checkin-hub-rs/.upgrade/release.pub"),
-            Path::new(status),
-        ] {
-            let meta = std::fs::symlink_metadata(file).ok()?;
-            if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+
+        let inbox = fs::symlink_metadata(upgrade_dir.join("inbox")).ok()?;
+        if !inbox.is_dir() || inbox.uid() != uid {
+            return None;
+        }
+        let (status_path, status_uid, status_mode) = if exe == panel_bin {
+            let bin = fs::symlink_metadata(&bin_dir).ok()?;
+            let panel = fs::symlink_metadata(&panel_bin).ok()?;
+            let updater = fs::symlink_metadata(root.join("checkin-updater")).ok()?;
+            let (upgrade_uid, upgrade_gid) = (bin.uid(), bin.gid());
+            if gid == 0
+                || upgrade_uid == 0
+                || upgrade_gid == 0
+                || upgrade_uid == uid
+                || upgrade_gid == gid
+                || !bin.is_dir()
+                || bin.mode() & 0o7777 != 0o755
+                || !panel.is_file()
+                || panel.uid() != upgrade_uid
+                || panel.mode() & 0o7777 != 0o755
+                || !updater.is_file()
+                || updater.uid() != 0
+                || updater.mode() & 0o7777 != 0o755
+                || inbox.gid() != upgrade_gid
+                || inbox.mode() & 0o7777 != 0o770
+            {
                 return None;
             }
+            (bin_dir.join("status"), upgrade_uid, Some(0o644))
+        } else {
+            if inbox.mode() & 0o7777 != 0o700 {
+                return None;
+            }
+            for file in [
+                legacy_bin,
+                root.join("openwrt-update.sh"),
+                upgrade_dir.join("release.pub"),
+            ] {
+                let meta = fs::symlink_metadata(file).ok()?;
+                if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+                    return None;
+                }
+            }
+            (upgrade_dir.join("status"), 0, None)
+        };
+
+        if !fs::symlink_metadata(&status_path).ok()?.is_file() {
+            return None;
         }
-        let inbox = std::fs::symlink_metadata("/opt/checkin-hub-rs/.upgrade/inbox").ok()?;
-        if !inbox.is_dir() || inbox.uid() != uid || inbox.mode() & 0o7777 != 0o700 {
+        let status_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(status_path)
+            .ok()?;
+        let meta = status_file.metadata().ok()?;
+        if !meta.is_file()
+            || meta.uid() != status_uid
+            || !status_mode.map_or(meta.mode() & 0o022 == 0, |mode| {
+                meta.mode() & 0o7777 == mode
+            })
+        {
             return None;
         }
         let mut value = String::new();
-        std::fs::File::open(status)
-            .ok()?
-            .take(32)
-            .read_to_string(&mut value)
-            .ok()?;
-        let status = UpdateStatus::parse(value.trim())?;
-        if status != UpdateStatus::Running && std::fs::symlink_metadata(UPDATE_REQUEST).is_ok() {
-            return Some(UpdateStatus::Pending);
+        status_file.take(33).read_to_string(&mut value).ok()?;
+        if value.len() > 32 {
+            return None;
         }
-        Some(status)
+        let status = UpdateStatus::parse(value.trim())?;
+        if status == UpdateStatus::Running {
+            return Some(status);
+        }
+        match fs::symlink_metadata(UPDATE_REQUEST) {
+            Ok(request) if request.is_dir() && request.uid() == uid => Some(UpdateStatus::Pending),
+            Err(err) if err.kind() == ErrorKind::NotFound => Some(status),
+            _ => None,
+        }
     };
     probe().unwrap_or(UpdateStatus::Disabled)
 }
