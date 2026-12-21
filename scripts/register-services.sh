@@ -118,6 +118,7 @@ fi
 
 backup=$(mktemp -d "$app/.service-registration.XXXXXX")
 restore=no
+keep_backup=no
 old_running=no
 old_enabled=no
 timer_running=no
@@ -149,7 +150,11 @@ finish() {
             if [ "$timer_running" = yes ]; then "$systemctl" start "$update.timer" 8>&- 9>&-; fi
         fi
     fi
-    rm -rf "$backup"
+    if [ "$keep_backup" = yes ]; then
+        printf '旧服务定义和定时配置备份：%s\n' "$backup"
+    else
+        rm -rf "$backup"
+    fi
     exit "$result"
 }
 trap finish EXIT
@@ -246,5 +251,8 @@ TIMER
     sleep 1
     "$systemctl" is-active --quiet "$name.service" 8>&- 9>&-
     "$systemctl" enable --now "$update.timer" 8>&- 9>&-
+fi
+if [ -f "$backup/${primary##*/}" ]; then
+    keep_backup=yes
 fi
 restore=no
