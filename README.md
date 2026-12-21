@@ -12,7 +12,7 @@
 usign -G -s release.sec -p release.pub
 ```
 
-将 `release.sec` 的全文存入本人可信 GitHub 仓库的 Actions secret `CHECKIN_RELEASE_SIGNING_KEY`，将 `release.pub` 的全文存入 Actions 仓库变量 `CHECKIN_RELEASE_PUBLIC_KEY`，供发布构建通过 `vars.CHECKIN_RELEASE_PUBLIC_KEY` 嵌入程序。安装器通过受保护的本机程序导出内置公钥并显示指纹，首次将公钥固定到 `/opt/checkin-hub-rs/.upgrade/release.pub`。可在生成公钥的设备上运行 `usign -F -p release.pub` 对照指纹。缺少内置公钥或公钥与已固定值不一致时，安装会停止。完成首次手动部署后执行：
+将 `release.sec` 的全文存入本人可信 GitHub 仓库的 Actions secret `CHECKIN_RELEASE_SIGNING_KEY`，将 `release.pub` 的全文存入 Actions secret `CHECKIN_RELEASE_PUBLIC_KEY`。未设置同名 secret 时，发布流程使用 Actions 仓库变量 `CHECKIN_RELEASE_PUBLIC_KEY`。公钥配置须保留原有的两行。Linux 标签发布会在打包时验证公钥已嵌入二进制，公钥缺失或校验失败时停止上传 Linux 包。签名作业缺少私钥或验签失败时会报错并停止上传签名。安装器通过受保护的本机程序导出内置公钥并显示指纹，首次将公钥固定到 `/opt/checkin-hub-rs/.upgrade/release.pub`。可在生成公钥的设备上运行 `usign -F -p release.pub` 对照指纹。缺少内置公钥或公钥与已固定值不一致时，安装会停止。完成首次手动部署后执行：
 
 ```sh
 cd /root/checkin-release

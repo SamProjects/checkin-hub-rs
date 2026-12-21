@@ -63,8 +63,16 @@ jobs:
       - name: Build release binary (Linux)
         if: matrix.os == 'linux'
         env:
-          CHECKIN_RELEASE_PUBLIC_KEY: ${{ vars.CHECKIN_RELEASE_PUBLIC_KEY }}
-        run: cross build --release --target ${{ matrix.target }}
+          CHECKIN_RELEASE_PUBLIC_KEY: ${{ secrets.CHECKIN_RELEASE_PUBLIC_KEY || vars.CHECKIN_RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          CHECKIN_RELEASE_PUBLIC_KEY="$(printf '%s\n' "$CHECKIN_RELEASE_PUBLIC_KEY" | sed 's/\r$//')"
+          if [[ "$GITHUB_REF" == refs/tags/v* && -z "$CHECKIN_RELEASE_PUBLIC_KEY" ]]; then
+            echo "::error::CHECKIN_RELEASE_PUBLIC_KEY must be configured for Linux tag releases."
+            exit 1
+          fi
+          export CHECKIN_RELEASE_PUBLIC_KEY
+          cross build --release --target ${{ matrix.target }}
 
       - name: Build release binary (Windows)
         if: matrix.os == 'windows'
@@ -75,9 +83,20 @@ jobs:
 
       - name: Package Linux tarball
         if: matrix.os == 'linux'
+        env:
+          CHECKIN_RELEASE_PUBLIC_KEY: ${{ secrets.CHECKIN_RELEASE_PUBLIC_KEY || vars.CHECKIN_RELEASE_PUBLIC_KEY }}
         run: |
+          set -euo pipefail
           mkdir -p dist
           cp target/${{ matrix.target }}/release/checkin-hub-rs dist/
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            key_line="$(printf '%s\n' "$CHECKIN_RELEASE_PUBLIC_KEY" | sed -n '2{s/\r$//;p;}')"
+            if [[ ! "$key_line" =~ ^[A-Za-z0-9+/]{56}$ ]] ||
+                ! grep -aFq -- "$key_line" dist/checkin-hub-rs; then
+              echo "::error::Linux release binary does not contain the configured usign public key."
+              exit 1
+            fi
+          fi
           cp config.example.toml README.md dist/
           cp -r plugins dist/
           cat << 'EOF' > dist/start.sh
@@ -166,12 +185,12 @@ jobs:
           BUILD_SHA256_X86_64: ${{ needs.build.outputs.sha256_x86_64 }}
           BUILD_SHA256_AARCH64: ${{ needs.build.outputs.sha256_aarch64 }}
           BUILD_SHA256_ARMV7: ${{ needs.build.outputs.sha256_armv7 }}
-          CHECKIN_RELEASE_PUBLIC_KEY: ${{ vars.CHECKIN_RELEASE_PUBLIC_KEY }}
+          CHECKIN_RELEASE_PUBLIC_KEY: ${{ secrets.CHECKIN_RELEASE_PUBLIC_KEY || vars.CHECKIN_RELEASE_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           if [[ -z "$CHECKIN_RELEASE_SIGNING_KEY" ]]; then
-            echo "::warning::CHECKIN_RELEASE_SIGNING_KEY is missing; Linux release packages remain available for manual updates only."
-            exit 0
+            echo "::error::CHECKIN_RELEASE_SIGNING_KEY must be configured for Linux tag releases."
+            exit 1
           fi
 
           if [[ -z "$CHECKIN_RELEASE_PUBLIC_KEY" ]]; then
@@ -183,9 +202,9 @@ jobs:
           cd "$SIGN_DIR"
           key="$(mktemp)"
           trap 'rm -f -- "$key" "$SIGN_DIR/message"' EXIT
-          printf '%s\n' "$CHECKIN_RELEASE_SIGNING_KEY" > "$key"
+          printf '%s\n' "$CHECKIN_RELEASE_SIGNING_KEY" | sed 's/\r$//' > "$key"
           unset CHECKIN_RELEASE_SIGNING_KEY
-          printf '%s\n' "$CHECKIN_RELEASE_PUBLIC_KEY" > release.pub
+          printf '%s\n' "$CHECKIN_RELEASE_PUBLIC_KEY" | sed 's/\r$//' > release.pub
           declare -A build_digests=(
             [x86_64]="$BUILD_SHA256_X86_64"
             [aarch64]="$BUILD_SHA256_AARCH64"
