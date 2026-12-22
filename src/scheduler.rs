@@ -60,7 +60,7 @@ pub static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 pub(crate) fn subscription_sync_due(last_sync_at: Option<&str>) -> bool {
     last_sync_at
         .and_then(|last_sync| chrono::DateTime::parse_from_rfc3339(last_sync).ok())
-        .is_none_or(|last_sync| Utc::now() - last_sync >= chrono::Duration::hours(24))
+        .is_none_or(|last_sync| Utc::now().signed_duration_since(last_sync) >= chrono::Duration::hours(24))
 }
 
 async fn sync_subscriptions(st: crate::web::WebState) {
