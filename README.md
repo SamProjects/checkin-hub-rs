@@ -10,17 +10,19 @@ OpenWrt 和使用 systemd 的 Linux 可从官方发布页下载对应架构的�
 ./install.sh
 ```
 
-安装器在 `/opt/checkin-hub-rs` 放置程序并注册本机服务。面板和升级器使用两组独立的非 root UID/GID。面板可写配置指定的数据与插件目录，升级器可更新 `bin/checkin-hub-rs`，程序通过升级收件箱传递请求。新安装默认监听 `0.0.0.0:5701`，避开青龙常用的 5700 端口。需要仅本机访问时使用 `./install.sh --host 127.0.0.1`。没有 root 权限或只需手动运行时，使用 `./install.sh --manual` 初始化配置，再以普通用户执行：
+安装器将程序放在 `/opt/checkin-hub-rs/bin/checkin-hub-rs` 并注册本机服务。面板以非 root 服务 UID/GID 运行，可写配置指定的数据和插件目录。系统通过同一程序的维护命令处理面板升级请求。发现待处理请求时，下载阶段以服务身份运行，验签和替换程序由具备本机管理员权限的更新流程完成。
+
+新安装默认监听 `0.0.0.0:5701`，避开青龙常用的 5700 端口。需要仅本机访问时使用 `./install.sh --host 127.0.0.1`。没有 root 权限或只需手动运行时，使用 `./install.sh --manual` 初始化配置，再以普通用户执行：
 
 ```sh
 ./checkin-hub-rs -c config.toml daemon --host 127.0.0.1
 ```
 
-旧版单程序安装可以继续使用已部署的升级助手。首次迁移到双程序方案须由管理员手动运行新包的 `install.sh`，以便配置独立身份和替换服务定义。安装器保留现有配置和数据，会复用已有的数据与插件目录所有权；两个目录须归同一非 root UID/GID 所有，权限为 0700。需要指定独立账户 ID 时使用 `--service-ids UID:GID --update-ids UID:GID`。systemd 的详细步骤见 [systemd 面板升级](docs/systemd-update.md)。
+从旧双程序布局切换到新版单程序布局时，管理员须在备份后从新版发布包解压目录执行一次 `./install.sh`，以更新服务注册。安装器保留已有配置和数据。已有数据与插件目录应归同一非 root UID/GID 所有，权限为 0700。需要指定服务账户 ID 时可加 `--service-ids UID:GID`。systemd 的详细步骤见 [systemd 面板升级](docs/systemd-update.md)。
 
-已有 `config.toml` 未指定 `[global].port` 时继续使用 5700。显式传入 `daemon --port` 会覆盖配置。旧版 v0.3.5、v0.3.6 的启动与健康检查脚本使用固定端口，仅更新主程序无法完成端口迁移。改端口前，请由管理员从新版 Linux 发布包同步更换 `checkin-updater` 和 `update-trigger.sh`，并用新版 `register-services.sh` 重新注册服务，再按实际新端口更新反向代理或防火墙规则。
+已有 `config.toml` 未指定 `[global].port` 时继续使用 5700。显式传入 `daemon --port` 会覆盖配置。新版服务的启动和健康检查读取配置端口。迁移后如需改端口，请同步更新反向代理或防火墙规则。
 
-安装后可在管理面板申请同一主次版本系列的补丁升级。升级器从官方 GitHub Releases 下载对应架构的包，用程序内置的发布公钥验证签名。健康检查失败回滚程序时，配置、数据库和插件仍需按需从备份恢复。
+安装后可在管理面板申请同一主次版本系列的补丁升级。程序从官方 GitHub Releases 下载对应架构的包，并用内置的发布公钥验证签名。健康检查失败时自动回滚程序。配置、数据库和插件可按需从备份恢复。
 
 ### 发布签名
 
@@ -30,9 +32,9 @@ OpenWrt 和使用 systemd 的 Linux 可从官方发布页下载对应架构的�
 usign -G -s release.sec -p release.pub
 ```
 
-将 `release.sec` 全文存入 Actions Secret `CHECKIN_RELEASE_SIGNING_KEY`，将 `release.pub` 两行全文存入 Actions Secret `CHECKIN_RELEASE_PUBLIC_KEY`。未设置同名公钥 Secret 时使用 Actions 仓库变量 `CHECKIN_RELEASE_PUBLIC_KEY`。Linux 标签发布在上传前核对两个二进制均已嵌入公钥。签名作业核对本次构建产物摘要，签名后使用同一公钥验签；缺少私钥或验签失败会停止上传签名。
+将 `release.sec` 全文存入 Actions Secret `CHECKIN_RELEASE_SIGNING_KEY`，将 `release.pub` 两行全文存入 Actions Secret `CHECKIN_RELEASE_PUBLIC_KEY`。未设置同名公钥 Secret 时使用 Actions 仓库变量 `CHECKIN_RELEASE_PUBLIC_KEY`。Linux 标签发布在上传前检查主程序是否嵌入公钥。签名作业核对本次构建产物摘要，签名后使用同一公钥验签。缺少私钥或验签失败时停止上传签名。
 
-本地编译可运行 `cargo build --release`，Linux 产物为 `target/release/checkin-hub-rs` 和 `target/release/checkin-updater`。自行发布时须在构建环境设置同一份公钥并用对应私钥签署发布包，方可使用面板升级。
+本地编译可运行 `cargo build --release`，Linux 产物为 `target/release/checkin-hub-rs`。自行发布时须在构建环境设置同一份公钥并用对应私钥签署发布包，方可使用面板升级。
 
 ## 0.3.1 插件网络权限
 
