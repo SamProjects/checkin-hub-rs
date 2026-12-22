@@ -1286,12 +1286,18 @@ fn sorted_domains(domains: &[String]) -> Vec<String> {
     domains
 }
 
-fn subscription_reviews<'a>(
+#[derive(Default)]
+struct SubscriptionPlan<'a> {
+    pending: Vec<SubscriptionReview<'a>>,
+    unchanged: HashMap<String, std::path::PathBuf>,
+}
+
+fn subscription_plan<'a>(
     st: &WebState,
     sub: &crate::db::DbSubscription,
     all_subs: &[crate::db::DbSubscription],
     batch: &'a SubscriptionScripts,
-) -> anyhow::Result<Vec<SubscriptionReview<'a>>> {
+) -> anyhow::Result<SubscriptionPlan<'a>> {
     let grants: HashMap<_, _> = st
         .db
         .load_subscription_script_grants(sub.id, &sub.url)?
@@ -1304,28 +1310,35 @@ fn subscription_reviews<'a>(
         && st
             .db
             .may_use_legacy_subscription_scripts(sub.id, &sub.url)?;
-    let mut pending = Vec::new();
+    let mut plan = SubscriptionPlan::default();
     for script in &batch.scripts {
         let name = &script.review.name;
         let domains = sorted_domains(&script.review.domains);
         let path = plugin_mgr::script_path(&st.config.global.plugins_dir, name)?;
-        let installed_domains = std::fs::metadata(&path)
+        let installed = std::fs::metadata(&path)
             .ok()
             .filter(|meta| meta.len() <= MAX_GITHUB_SCRIPT_BYTES as u64)
-            .and_then(|_| std::fs::read_to_string(path).ok())
-            .and_then(|script| crate::domains::parse(&script).ok())
+            .and_then(|_| std::fs::read_to_string(&path).ok());
+        let installed_domains = installed
+            .as_deref()
+            .and_then(|script| crate::domains::parse(script).ok())
             .map(|domains| sorted_domains(&domains));
         let matches_installed = installed_domains.as_ref() == Some(&domains);
         if matches_installed {
             let bound = grants.get(name).is_some_and(|(source, granted)| {
                 source == &script.source && sorted_domains(granted) == domains
             });
-            if bound
-                || (legacy
-                    && !all_subs
-                        .iter()
-                        .any(|other| other.id != sub.id && subscription_claims_script(other, name))
-                    && !st.db.subscription_script_has_grant(name)?)
+            if bound {
+                if installed.as_deref() == Some(script.content.as_str()) {
+                    plan.unchanged.insert(name.clone(), path);
+                }
+                continue;
+            }
+            if legacy
+                && !all_subs
+                    .iter()
+                    .any(|other| other.id != sub.id && subscription_claims_script(other, name))
+                && !st.db.subscription_script_has_grant(name)?
             {
                 continue;
             }
@@ -1339,12 +1352,12 @@ fn subscription_reviews<'a>(
             domains,
             sha256,
         };
-        pending.push(SubscriptionReview {
+        plan.pending.push(SubscriptionReview {
             review,
             source: &script.source,
         });
     }
-    Ok(pending)
+    Ok(plan)
 }
 
 fn subscription_claims_script(sub: &crate::db::DbSubscription, name: &str) -> bool {
@@ -1548,8 +1561,8 @@ async fn sync_subscription(
         )
             .into_response();
     }
-    let pending = match subscription_reviews(&st, sub, &subs, &batch) {
-        Ok(pending) => pending,
+    let SubscriptionPlan { pending, unchanged } = match subscription_plan(&st, sub, &subs, &batch) {
+        Ok(plan) => plan,
         Err(err) => return subscription_state_error(&st, id, err),
     };
     if automatic && !pending.is_empty() {
@@ -1592,33 +1605,47 @@ async fn sync_subscription(
     if let Some(response) = pending_script_review(pending_reviews, &approvals.approvals) {
         return response;
     }
-    if let Err(err) = st.db.save_subscription_script_grants(id, &sub.url, &[]) {
-        return subscription_state_error(&st, id, err);
-    }
     let total = batch.scripts.len();
+    if !automatic || unchanged.len() != total {
+        if let Err(err) = st.db.save_subscription_script_grants(id, &sub.url, &[]) {
+            return subscription_state_error(&st, id, err);
+        }
+    }
     let mut installed = 0;
     let mut tasks = 0;
     let mut failures = 0;
     for script in batch.scripts {
-        if let Err(err) = st.db.clear_subscription_script_grant(&script.review.name) {
-            return subscription_state_error(&st, id, err);
-        }
-        let path = match plugin_mgr::write_script(
-            &st.config.global.plugins_dir,
-            &script.review.name,
-            &script.content,
-        ) {
-            Ok(path) => path,
-            Err(err) => {
-                tracing::warn!(path = %script.review.name, %err, "订阅脚本写入失败");
-                failures += 1;
-                continue;
+        let path = if let Some(path) = unchanged.get(&script.review.name).filter(|_| automatic) {
+            path.clone()
+        } else {
+            if let Err(err) = st.db.clear_subscription_script_grant(&script.review.name) {
+                return subscription_state_error(&st, id, err);
             }
+            let path = match plugin_mgr::write_script(
+                &st.config.global.plugins_dir,
+                &script.review.name,
+                &script.content,
+            ) {
+                Ok(path) => path,
+                Err(err) => {
+                    tracing::warn!(path = %script.review.name, %err, "订阅脚本写入失败");
+                    failures += 1;
+                    continue;
+                }
+            };
+            let grant = (
+                script.review.name.clone(),
+                script.source,
+                sorted_domains(&script.review.domains),
+            );
+            if let Err(err) = st
+                .db
+                .save_subscription_script_grants(id, &sub.url, &[grant])
+            {
+                return subscription_state_error(&st, id, err);
+            }
+            path
         };
-        let grant = (script.review.name.clone(), script.source, sorted_domains(&script.review.domains));
-        if let Err(err) = st.db.save_subscription_script_grants(id, &sub.url, &[grant]) {
-            return subscription_state_error(&st, id, err);
-        }
         installed += 1;
         if let Some(task) = script.task.filter(|_| sub.auto_add_cron) {
             let plugin = task
@@ -2287,6 +2314,63 @@ mod tests {
         ] {
             assert!(task_retry_settings(&payload(invalid), None).is_err());
         }
+    }
+
+    #[test]
+    fn only_bound_byte_identical_subscription_scripts_can_skip_writes() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("checkin-sync-plan-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir)?;
+        let result = (|| -> anyhow::Result<()> {
+            let mut config: AppConfig = toml::from_str("")?;
+            config.global.plugins_dir = dir.join("plugins");
+            let st = WebState {
+                db: Database::open(&dir)?,
+                store: KvStore::open(&dir)?,
+                config: Arc::new(config),
+                setup_code: None,
+            };
+            let source = "https://example.com/demo.js";
+            let id = st.db.upsert_subscription(
+                None,
+                "demo",
+                source,
+                true,
+                true,
+                1,
+                0,
+                &[],
+                Some(true),
+            )?;
+            let subs = st.db.list_subscriptions()?;
+            let sub = &subs[0];
+            let name = "demo.js";
+            let content = "// @domains none\n";
+            plugin_mgr::write_script(&st.config.global.plugins_dir, name, content)?;
+            let mut batch = SubscriptionScripts::default();
+            batch.add(name.into(), content.into(), source, None)?;
+
+            let first = subscription_plan(&st, sub, &subs, &batch)?;
+            assert_eq!(first.pending.len(), 1);
+            assert!(first.unchanged.is_empty());
+
+            st.db.save_subscription_script_grants(
+                id,
+                source,
+                &[(name.into(), source.into(), vec![])],
+            )?;
+            let unchanged = subscription_plan(&st, sub, &subs, &batch)?;
+            assert!(unchanged.pending.is_empty());
+            assert!(unchanged.unchanged.contains_key(name));
+
+            let mut changed_batch = SubscriptionScripts::default();
+            changed_batch.add(name.into(), format!("{content}// updated\n"), source, None)?;
+            let changed = subscription_plan(&st, sub, &subs, &changed_batch)?;
+            assert!(changed.pending.is_empty());
+            assert!(changed.unchanged.is_empty());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir)?;
+        result
     }
 
     #[test]
