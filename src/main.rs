@@ -63,7 +63,7 @@ enum Commands {
     Run {
         /// Optional task name (matches task name or plugin)
         task: Option<String>,
-        /// Skip sending notifications (useful for local debugging)
+        /// Skip routine notifications (security alerts still apply)
         #[arg(long)]
         no_notify: bool,
     },
@@ -205,7 +205,12 @@ async fn run(cli: Cli, command: Commands) -> Result<()> {
                 let (title, body) = runner::format_notification(&dt.name, &results);
                 let _ = db.record_run(Some(dt.id), &dt.name, all_ok, dur_ms, &title, &body);
                 println!("{title}\n{body}\n");
-                if !no_notify {
+                let wants_notification = if all_ok {
+                    dt.notify_success
+                } else {
+                    dt.notify_failure
+                };
+                if runner::has_security_alert(&results) || (!no_notify && wants_notification) {
                     notifier.send(&title, &body).await;
                 }
             }

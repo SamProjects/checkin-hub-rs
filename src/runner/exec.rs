@@ -66,6 +66,7 @@ pub async fn run_exec_task(
                 ok: parsed.ok,
                 summary: parsed.summary,
                 details: parsed.details,
+                security_alert: false,
             });
         }
     }
@@ -88,6 +89,7 @@ pub async fn run_exec_task(
             format!("执行失败 (exit={:?})", status.code())
         },
         details: Some(combined),
+        security_alert: false,
     })
 }
 

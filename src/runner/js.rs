@@ -524,6 +524,7 @@ pub async fn run_js_task(
         ok: parsed.ok,
         summary: parsed.summary,
         details: parsed.details,
+        security_alert: false,
     })
 }
 

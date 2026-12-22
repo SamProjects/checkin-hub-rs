@@ -16,6 +16,8 @@ pub struct CheckinResult {
     pub summary: String,
     #[serde(default)]
     pub details: Option<String>,
+    #[serde(skip)]
+    security_alert: bool,
 }
 
 #[derive(Debug)]
@@ -68,6 +70,7 @@ pub async fn execute_task(
                     ok: false,
                     summary: err.to_string(),
                     details: None,
+                    security_alert: true,
                 });
                 break;
             }
@@ -76,12 +79,14 @@ pub async fn execute_task(
                 ok: false,
                 summary: format!("执行错误: {err}"),
                 details: None,
+                security_alert: false,
             },
             Err(_) => CheckinResult {
                 account: label,
                 ok: false,
                 summary: format!("执行超时 ({}s)", task_timeout.as_secs()),
                 details: None,
+                security_alert: false,
             },
         };
         clean_result(&mut result, &account, task, env_map);
@@ -91,10 +96,14 @@ pub async fn execute_task(
     Ok(results)
 }
 
+pub fn has_security_alert(results: &[CheckinResult]) -> bool {
+    results.iter().any(|result| result.security_alert)
+}
+
 pub fn format_notification(task_name: &str, results: &[CheckinResult]) -> (String, String) {
     let total = results.len();
     let ok_count = results.iter().filter(|r| r.ok).count();
-    let title = if results.iter().any(|r| !r.ok && r.summary.starts_with("安全警报：")) {
+    let title = if has_security_alert(results) {
         format!("安全警报 {task_name}")
     } else if ok_count == total {
         format!("成功 {task_name}")
@@ -168,4 +177,23 @@ fn redact_multi_account_and_cookie_values() {
     let mut text = "Cookie fragment secret-token | account-second".to_string();
     redact(&mut text, "sid=secret-token; id=123456&account-second");
     assert_eq!(text, "Cookie fragment [已隐藏] | [已隐藏]");
+}
+
+#[test]
+fn only_runtime_security_alerts_get_security_notification() {
+    let mut result: CheckinResult = serde_json::from_value(serde_json::json!({
+        "account": "test",
+        "ok": false,
+        "summary": "安全警报：测试",
+        "security_alert": true,
+    }))
+    .unwrap();
+    assert!(!has_security_alert(std::slice::from_ref(&result)));
+    assert_eq!(
+        format_notification("demo", std::slice::from_ref(&result)).0,
+        "失败 demo"
+    );
+    result.security_alert = true;
+    assert!(has_security_alert(std::slice::from_ref(&result)));
+    assert_eq!(format_notification("demo", &[result]).0, "安全警报 demo");
 }
