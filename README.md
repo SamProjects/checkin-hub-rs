@@ -4,19 +4,21 @@
 
 ## Linux 安装与面板升级
 
-OpenWrt 和使用 systemd 的 Linux 可从官方发布页下载对应架构的包。首次安装或迁移前，请停止旧服务并备份配置、完整数据目录（含 `secrets.key`）和插件。在 root 的私有目录中解压安装包，例如 /root/checkin-release，再以 root 在解压目录执行：
+OpenWrt 和使用 systemd 的 Linux 可从官方发布页下载对应架构的包。首次安装或迁移前，请停止旧服务并备份配置、完整数据目录（含 `secrets.key`）和插件。在 root 的私有目录中解压安装包，例如 /root/checkin-release，新安装先编辑解压目录中的 `config.example.toml`，再以 root 在解压目录执行：
 
 ```sh
 ./install.sh
 ```
 
-安装器在 `/opt/checkin-hub-rs` 放置程序并注册本机服务。面板和升级器使用两组独立的非 root UID/GID。面板可写配置指定的数据与插件目录，升级器可更新 `bin/checkin-hub-rs`，程序通过升级收件箱传递请求。默认监听 `0.0.0.0:5700`。需要仅本机访问时使用 `./install.sh --host 127.0.0.1`。没有 root 权限或只需手动运行时，使用 `./install.sh --manual` 初始化配置，再以普通用户执行：
+安装器在 `/opt/checkin-hub-rs` 放置程序并注册本机服务。面板和升级器使用两组独立的非 root UID/GID。面板可写配置指定的数据与插件目录，升级器可更新 `bin/checkin-hub-rs`，程序通过升级收件箱传递请求。新安装默认监听 `0.0.0.0:5701`，避开青龙常用的 5700 端口。需要仅本机访问时使用 `./install.sh --host 127.0.0.1`。没有 root 权限或只需手动运行时，使用 `./install.sh --manual` 初始化配置，再以普通用户执行：
 
 ```sh
-./checkin-hub-rs -c config.toml daemon --host 127.0.0.1 --port 5700
+./checkin-hub-rs -c config.toml daemon --host 127.0.0.1
 ```
 
 旧版单程序安装可以继续使用已部署的升级助手。首次迁移到双程序方案须由管理员手动运行新包的 `install.sh`，以便配置独立身份和替换服务定义。安装器保留现有配置和数据，会复用已有的数据与插件目录所有权；两个目录须归同一非 root UID/GID 所有，权限为 0700。需要指定独立账户 ID 时使用 `--service-ids UID:GID --update-ids UID:GID`。systemd 的详细步骤见 [systemd 面板升级](docs/systemd-update.md)。
+
+已有 `config.toml` 未指定 `[global].port` 时继续使用 5700。显式传入 `daemon --port` 会覆盖配置。旧版 v0.3.5、v0.3.6 的启动与健康检查脚本使用固定端口，仅更新主程序无法完成端口迁移。改端口前，请由管理员从新版 Linux 发布包同步更换 `checkin-updater` 和 `update-trigger.sh`，并用新版 `register-services.sh` 重新注册服务，再按实际新端口更新反向代理或防火墙规则。
 
 安装后可在管理面板申请同一主次版本系列的补丁升级。升级器从官方 GitHub Releases 下载对应架构的包，用程序内置的发布公钥验证签名。健康检查失败回滚程序时，配置、数据库和插件仍需按需从备份恢复。
 
@@ -112,16 +114,16 @@ docker run -d \
 
 新安装请在可信的主机终端执行 `docker exec checkin-hub-rs cat /app/data/setup-code`，将初始化码填入面板。不要分享该文件或将它写入日志。既有用户应继续使用原卷和挂载目录，切勿直接用新卷替换已有数据。
 
-如采用 [docker-compose.yml](docker-compose.yml)，先准备 `./config.toml`、`./data` 和 `./plugins`。新安装可复制 `config.example.toml`，避免覆盖原配置。容器使用 UID/GID 10001，须能读取配置和读写这两个目录。在主机端只对该服务的专用目录授权，不要开放全局写权限。确认后执行 `docker compose up -d`。默认仅在本机发布端口，远程管理请使用 SSH 隧道或可信的 HTTPS 反向代理。
+如采用 [docker-compose.yml](docker-compose.yml)，先准备 `./config.toml`、`./data` 和 `./plugins`。新安装可复制 `config.example.toml`，避免覆盖原配置。上述容器部署中的镜像通过启动参数指定监听 5700，优先于模板端口。容器使用 UID/GID 10001，须能读取配置和读写这两个目录。在主机端只对该服务的专用目录授权，不要开放全局写权限。确认后执行 `docker compose up -d`。默认仅在本机发布端口，远程管理请使用 SSH 隧道或可信的 HTTPS 反向代理。
 
 ### 方式 2：二进制压缩包运行（OpenWrt / Linux / Windows）
 
-从 Releases 下载对应平台压缩包解压后，直接运行附带的启动脚本（首次会自动将 `config.example.toml` 复制为正式的 `config.toml`，后续升级不会覆盖你的配置）：
+从 Releases 下载对应平台压缩包并解压。首次运行前可编辑 `config.example.toml`，然后运行附带的启动脚本。脚本只在 `config.toml` 尚未存在时复制模板：
 
 - **Linux / OpenWrt**：`./start.sh`
 - **Windows**：双击 `start.bat`
 
-启动后浏览器访问 `http://127.0.0.1:5700`，首次打开需读取本机数据目录内的 `setup-code` 文件（默认 `data/setup-code`），再设置管理员账号与密码。初始化完成后该码失效。
+启用示例端口后，浏览器访问 `http://127.0.0.1:5701`。首次打开需读取本机数据目录内的 `setup-code` 文件（默认 `data/setup-code`），再设置管理员账号与密码。初始化完成后该码失效。
 
 ### CLI 常用命令
 
@@ -133,13 +135,13 @@ docker run -d \
 ./checkin-hub-rs plugin list
 
 # 手动跑一次指定任务（--no-notify 调试时不发推送）
-./checkin-hub-rs run hello-demo --no-notify
+./checkin-hub-rs run <任务名> --no-notify
 
 # 查看任务列表和下次执行时间
 ./checkin-hub-rs list
 
-# 常驻运行（带 Web UI，默认端口 5700）
-./checkin-hub-rs -c config.toml daemon --port 5700
+# 常驻运行（带 Web UI，端口读取配置）
+./checkin-hub-rs -c config.toml daemon
 ```
 
 从远程安装单个插件：
@@ -189,7 +191,11 @@ export async function run(ctx) {
 
 ## 通知渠道
 
-目前内置了 Bark、企业微信、钉钉、Telegram、PushPlus、Server酱 和通用 Webhook，具体字段见 [config.example.toml](config.example.toml)。
+可在面板「设置 → 通知设置」配置 Bark、企业微信、钉钉、Telegram、PushPlus、Server 酱和通用 Webhook 等渠道。
+
+旧版 TOML 的 `[[tasks]]` 仅在数据库任务表为空时导入，不会覆盖面板中已有的任务。运行时仍会从匹配的 TOML 任务读取账户、工作目录和任务专属环境变量，并用本地启用的任务配置校验外部命令授权。旧版 `[notify]` 配置在数据库尚无通知设置时初始化通知渠道，之后优先使用面板保存的设置。迁移时请保留仍在使用的旧配置和数据库。
+
+旧版 `[global]` 中的 `default_jitter_secs` 和 `timeout_secs` 分别为未指定随机延迟和执行超时的 TOML 任务提供默认值（120 秒和 60 秒）。面板中新建或编辑的任务使用各自保存的设置。
 
 ## 编译与发布
 

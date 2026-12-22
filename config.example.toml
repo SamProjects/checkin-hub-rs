@@ -1,61 +1,7 @@
-# checkin-hub-rs 配置文件示例
-
+# 首次安装前按需调整端口、时区和目录。
 [global]
+port = 5701
 timezone = "Asia/Shanghai"
-default_jitter_secs = 180   # 默认随机延迟 0~180 秒防风控
-plugins_dir = "plugins"
-# lock_plugins = true  # 禁用在线修改、删除脚本和订阅同步
-# plugin_env = { "example/demo" = ["EXAMPLE_TOKEN"] } # 设置后自动锁定插件，未列出的入口不获全局变量
 data_dir = "data"
-timeout_secs = 60
+plugins_dir = "plugins"
 max_log_entries = 2000 # 每小时分别清理运行和登录日志，0 表示不自动清理
-
-# 按需启用以下任意通知渠道
-[notify.bark]
-enabled = false
-url = "https://api.day.app/YOUR_BARK_KEY"
-group = "checkin-hub-rs"
-
-[notify.wecom]
-enabled = false
-webhook_url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=YOUR_KEY"
-
-[notify.dingtalk]
-enabled = false
-webhook_url = "https://oapi.dingtalk.com/robot/send?access_token=YOUR_TOKEN"
-
-[notify.telegram]
-enabled = false
-bot_token = "123456:ABCDEF"
-chat_id = "123456789"
-
-[notify.pushplus]
-enabled = false
-token = "YOUR_PUSHPLUS_TOKEN"
-
-[notify.serverchan]
-enabled = false
-send_key = "YOUR_SEND_KEY"
-
-# 示例 1：QuickJS 插件（零依赖，OpenWrt 与云服务器通用）
-[[tasks]]
-name = "hello-demo"
-enabled = true
-type = "js"
-plugin = "hello"
-cron = "0 8 * * *"
-jitter_secs = 0
-accounts = [
-  { remark = "测试账号", token = "demo-token-123" }
-]
-
-# 提示：什么值得买等社区插件请直接在 Web UI「订阅管理」中添加仓库订阅（如 https://github.com/SamProjects/checkin-hub-rs-smzdm）自动同步
-
-# 示例 2：外部进程托管（兼容现有 Go / Python / Shell 程序，如悦秀会、越秀房宝）
-[[tasks]]
-name = "悦秀会"
-enabled = false
-type = "exec"
-command = "/opt/checkin/yuexiu-club"
-args = []
-cron = "30 8 * * *"
