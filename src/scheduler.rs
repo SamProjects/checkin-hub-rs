@@ -1,10 +1,10 @@
 use crate::config::AppConfig;
-use crate::db::Database;
+use crate::db::{Database, DbTask};
 use crate::notify::Notifier;
-use crate::runner::{execute_task, format_notification};
+use crate::runner::{execute_task, format_notification, has_security_alert};
 use crate::store::KvStore;
 use anyhow::{anyhow, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use cron::Schedule;
 use rand::Rng;
@@ -60,7 +60,9 @@ pub static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 pub(crate) fn subscription_sync_due(last_sync_at: Option<&str>) -> bool {
     last_sync_at
         .and_then(|last_sync| chrono::DateTime::parse_from_rfc3339(last_sync).ok())
-        .is_none_or(|last_sync| Utc::now().signed_duration_since(last_sync) >= chrono::Duration::hours(24))
+        .is_none_or(|last_sync| {
+            Utc::now().signed_duration_since(last_sync) >= chrono::Duration::hours(24)
+        })
 }
 
 async fn sync_subscriptions(st: crate::web::WebState) {
@@ -80,6 +82,152 @@ async fn sync_subscriptions(st: crate::web::WebState) {
         }
         sleep(Duration::from_secs(60)).await;
     }
+}
+
+enum ScheduledRun {
+    Regular { next: Option<DateTime<Tz>> },
+    Retry { at: String },
+}
+
+fn retry_time(value: Option<&str>, tz: Tz) -> Option<DateTime<Tz>> {
+    value
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.with_timezone(&tz))
+}
+
+fn next_retry(
+    retry_cron: &str,
+    max_retries: i64,
+    count: i64,
+    after: DateTime<Tz>,
+    until: Option<DateTime<Tz>>,
+) -> Option<String> {
+    if count >= max_retries {
+        return None;
+    }
+    let until = until?;
+    let schedule = parse_cron(retry_cron).ok()?;
+    schedule
+        .after(&after)
+        .next()
+        .filter(|next| *next < until)
+        .map(|next| next.to_rfc3339())
+}
+
+async fn run_scheduled(
+    config: Arc<AppConfig>,
+    db: Database,
+    store: KvStore,
+    tz: Tz,
+    task: DbTask,
+    slot: ScheduledRun,
+    _reservation: Reservation,
+) -> Result<()> {
+    if matches!(slot, ScheduledRun::Regular { .. }) && task.jitter_secs > 0 {
+        let jitter = rand::thread_rng().gen_range(0..=task.jitter_secs as u64);
+        if jitter > 0 {
+            info!(task = %task.name, jitter_secs = jitter, "applying random jitter");
+            sleep(Duration::from_secs(jitter)).await;
+        }
+    }
+
+    let Ok(_permit) = WORKERS.acquire().await else {
+        return Ok(());
+    };
+    let Some(task_now) = db.get_task(task.id)? else {
+        return Ok(());
+    };
+    if !task_now.enabled || task_now.retry_revision != task.retry_revision {
+        return Ok(());
+    }
+    let task = task_now;
+    let now = Utc::now().with_timezone(&tz);
+    let (revision, count, until) = match slot {
+        ScheduledRun::Regular { next } => {
+            let until = next.map(|time| time.to_rfc3339());
+            let revision = if task.max_retries > 0 {
+                db.start_retry_cycle(task.id, task.retry_revision, until.as_deref())?
+            } else {
+                Some(task.retry_revision)
+            };
+            (revision, 0, next)
+        }
+        ScheduledRun::Retry { at } => {
+            let until = retry_time(task.retry_until.as_deref(), tz);
+            if until.is_some_and(|until| now >= until) {
+                return Ok(());
+            }
+            let count = task.retry_count.saturating_add(1);
+            // Store the next slot when claiming, so a daemon restart does not
+            // replay the claimed attempt or discard its remaining retry budget.
+            let next = next_retry(&task.retry_cron, task.max_retries, count, now, until);
+            (
+                db.claim_retry(
+                    task.id,
+                    task.retry_revision,
+                    &at,
+                    &now.to_rfc3339(),
+                    next.as_deref(),
+                )?,
+                count,
+                until,
+            )
+        }
+    };
+    let Some(revision) = revision else {
+        return Ok(());
+    };
+
+    let task_cfg = task.to_task_config(&config);
+    let env_map = db.enabled_env_map().unwrap_or_default();
+    let started = Instant::now();
+    let (ok, security_alert, title, body) =
+        match execute_task(&task_cfg, &config.global, &store, &env_map).await {
+            Ok(results) => {
+                let ok = results.iter().all(|result| result.ok);
+                let (title, body) = format_notification(&task.name, &results);
+                (ok, has_security_alert(&results), title, body)
+            }
+            Err(err) => {
+                warn!(task_id = task.id, %err, "scheduled task failed");
+                (
+                    false,
+                    false,
+                    format!("{} 执行异常", task.name),
+                    err.to_string(),
+                )
+            }
+        };
+    let duration_ms = started.elapsed().as_millis() as i64;
+    db.record_run(Some(task.id), &task.name, ok, duration_ms, &title, &body)?;
+
+    let waiting_for_retry = if ok || task.max_retries == 0 {
+        false
+    } else {
+        let next = if security_alert {
+            None
+        } else {
+            next_retry(
+                &task.retry_cron,
+                task.max_retries,
+                count,
+                Utc::now().with_timezone(&tz),
+                until,
+            )
+        };
+        db.set_retry_at(task.id, revision, next.as_deref())? && next.is_some()
+    };
+    if task.max_retries > 0 {
+        CHANGED.notify_one();
+    }
+    if security_alert
+        || (ok && task.notify_success)
+        || (!ok && !waiting_for_retry && task.notify_failure)
+    {
+        let notify_cfg = db.get_notify_config(&config.notify);
+        Notifier::new(notify_cfg).send(&title, &body).await;
+    }
+    Ok(())
 }
 
 pub async fn run_daemon(
@@ -125,7 +273,7 @@ pub async fn run_daemon(
                     Ok(tasks) => {
                         let mut old: std::collections::HashMap<_, _> = plans
                             .drain(..)
-                            .map(|(id, expr, schedule, next)| ((id, expr), (schedule, next)))
+                            .map(|(id, expr, schedule, next, _)| ((id, expr), (schedule, next)))
                             .collect();
                         for task in tasks.into_iter().filter(|t| t.enabled) {
                             let key = (task.id, task.cron);
@@ -142,7 +290,8 @@ pub async fn run_daemon(
                                 let next = schedule.after(&now).next();
                                 (schedule, next)
                             };
-                            plans.push((key.0, key.1, schedule, next));
+                            let retry = retry_time(task.retry_at.as_deref(), tz);
+                            plans.push((key.0, key.1, schedule, next, retry));
                         }
                         refreshed = Instant::now();
                     }
@@ -150,80 +299,78 @@ pub async fn run_daemon(
                 }
             }
             let mut wait = Duration::from_secs(60);
-            for (id, _, schedule, next) in &mut plans {
-                let Some(due) = *next else { continue };
-                if due > now {
+            for (id, cron, schedule, next, retry) in &mut plans {
+                let regular_due = next.is_some_and(|due| due <= now);
+                if regular_due {
+                    *next = schedule.after(&now).next();
+                }
+                if let Some(due) = *next {
                     wait = wait.min((due - now).to_std().unwrap_or_default());
-                    continue;
                 }
-                *next = schedule.after(&now).next();
-                if let Some(t) = *next {
-                    wait = wait.min((t - now).to_std().unwrap_or_default());
+                if !regular_due {
+                    let Some(retry_due) = *retry else { continue };
+                    if retry_due > now {
+                        wait = wait.min((retry_due - now).to_std().unwrap_or_default());
+                        continue;
+                    }
+                    if active(*id) {
+                        wait = wait.min(Duration::from_secs(1));
+                        continue;
+                    }
                 }
-                let Ok(Some(db_task)) = db.get_task(*id) else {
+                let Ok(Some(task)) = db.get_task(*id) else {
                     continue;
                 };
-                if !db_task.enabled {
+                *retry = retry_time(task.retry_at.as_deref(), tz);
+                if !task.enabled || task.cron != *cron {
                     continue;
                 }
+                let slot = if regular_due {
+                    ScheduledRun::Regular { next: *next }
+                } else if let Some(at) = task.retry_at.as_deref() {
+                    let due = retry_time(Some(at), tz);
+                    let until = retry_time(task.retry_until.as_deref(), tz);
+                    if due.is_none()
+                        || until.is_some_and(|until| now >= until || due >= Some(until))
+                        || task.retry_count >= task.max_retries
+                    {
+                        // Do not invalidate an in-flight worker's revision.
+                        if !active(*id) {
+                            let _ = db.set_retry_at(*id, task.retry_revision, None);
+                            *retry = None;
+                        }
+                        continue;
+                    }
+                    let due = due.unwrap();
+                    if due > now {
+                        wait = wait.min((due - now).to_std().unwrap_or_default());
+                        continue;
+                    }
+                    ScheduledRun::Retry { at: at.to_owned() }
+                } else {
+                    continue;
+                };
                 let Some(reservation) = reserve(*id) else {
-                    warn!(task_id = *id, "task already active or queue full");
+                    if regular_due {
+                        warn!(task_id = *id, "task already active or queue full");
+                    }
+                    if retry.is_some() {
+                        wait = wait.min(Duration::from_secs(1));
+                    }
                     continue;
                 };
-                let db_c = db.clone();
-                let store_c = store.clone();
-                let cfg_c = Arc::clone(&config);
+                if retry.is_some() {
+                    wait = wait.min(Duration::from_secs(1));
+                }
+                let db = db.clone();
+                let store = store.clone();
+                let config = Arc::clone(&config);
+                let id = *id;
                 tokio::spawn(async move {
-                    let _reservation = reservation;
-                    if db_task.jitter_secs > 0 {
-                        let jitter = rand::thread_rng().gen_range(0..=db_task.jitter_secs as u64);
-                        if jitter > 0 {
-                            info!(task = %db_task.name, jitter_secs = jitter, "applying random jitter");
-                            sleep(Duration::from_secs(jitter)).await;
-                        }
-                    }
-                    let Ok(_permit) = WORKERS.acquire().await else {
-                        return;
-                    };
-                    let Ok(Some(current)) = db_c.get_task(db_task.id) else {
-                        return;
-                    };
-                    if !current.enabled || current.cron != db_task.cron {
-                        return;
-                    }
-                    let db_task = current;
-                    let task_cfg = db_task.to_task_config(&cfg_c);
-                    let env_map = db_c.enabled_env_map().unwrap_or_default();
-                    let started = Instant::now();
-                    match execute_task(&task_cfg, &cfg_c.global, &store_c, &env_map).await {
-                        Ok(results) => {
-                            let dur_ms = started.elapsed().as_millis() as i64;
-                            let all_ok = results.iter().all(|r| r.ok);
-                            let (title, body) = format_notification(&db_task.name, &results);
-                            let _ = db_c.record_run(
-                                Some(db_task.id),
-                                &db_task.name,
-                                all_ok,
-                                dur_ms,
-                                &title,
-                                &body,
-                            );
-                            let notify_cfg = db_c.get_notify_config(&cfg_c.notify);
-                            Notifier::new(notify_cfg).send(&title, &body).await;
-                        }
-                        Err(err) => {
-                            let dur_ms = started.elapsed().as_millis() as i64;
-                            let msg = err.to_string();
-                            warn!(task = %db_task.name, error = %msg, "scheduled task failed");
-                            let _ = db_c.record_run(
-                                Some(db_task.id),
-                                &db_task.name,
-                                false,
-                                dur_ms,
-                                "执行异常",
-                                &msg,
-                            );
-                        }
+                    if let Err(err) =
+                        run_scheduled(config, db, store, tz, task, slot, reservation).await
+                    {
+                        warn!(task_id = id, %err, "scheduled task state update failed");
                     }
                 });
             }
@@ -270,6 +417,21 @@ mod tests {
             .take(4)
             .collect();
         assert_eq!(ticks[3] - ticks[0], chrono::Duration::seconds(3));
+    }
+
+    #[test]
+    fn retries_are_bounded_by_count_and_the_next_regular_run() {
+        let tz = chrono_tz::Asia::Shanghai;
+        let failed = retry_time(Some("2026-02-01T10:10:42+08:00"), tz).unwrap();
+        let next = retry_time(Some("2026-02-01T10:11:00+08:00"), tz).unwrap();
+        let later = retry_time(Some("2026-02-01T10:12:00+08:00"), tz).unwrap();
+        assert_eq!(
+            next_retry("* * * * *", 2, 1, failed, Some(later)).as_deref(),
+            Some("2026-02-01T10:11:00+08:00")
+        );
+        assert!(next_retry("* * * * *", 2, 2, failed, Some(later)).is_none());
+        assert!(next_retry("* * * * *", 2, 1, failed, Some(next)).is_none());
+        assert!(next_retry("* * * * *", 2, 1, failed, None).is_none());
     }
 
     #[test]
