@@ -964,6 +964,7 @@ async fn update_sub(
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
     }
+    let _sync_guard = SUBSCRIPTION_SYNC_LOCK.lock().await;
     match st.db.upsert_subscription(
         Some(id),
         body.name.trim(),
@@ -992,6 +993,7 @@ async fn delete_sub(
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
     }
+    let _sync_guard = SUBSCRIPTION_SYNC_LOCK.lock().await;
     let _ = st.db.delete_subscription(id);
     Json(json!({ "ok": true })).into_response()
 }
@@ -1176,6 +1178,7 @@ struct SubscriptionTask {
 struct SubscriptionScript {
     review: ScriptReview,
     content: String,
+    source: String,
     task: Option<SubscriptionTask>,
 }
 
@@ -1190,6 +1193,7 @@ impl SubscriptionScripts {
         &mut self,
         name: String,
         content: String,
+        source: &str,
         task: Option<SubscriptionTask>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -1205,10 +1209,128 @@ impl SubscriptionScripts {
         self.scripts.push(SubscriptionScript {
             review,
             content,
+            source: source.to_owned(),
             task,
         });
         Ok(())
     }
+}
+
+struct SubscriptionReview<'a> {
+    review: ScriptReview,
+    source: &'a str,
+}
+
+fn sorted_domains(domains: &[String]) -> Vec<String> {
+    let mut domains: Vec<_> = domains
+        .iter()
+        .map(|domain| domain.to_ascii_lowercase())
+        .collect();
+    domains.sort_unstable();
+    domains.dedup();
+    domains
+}
+
+fn subscription_reviews<'a>(
+    st: &WebState,
+    sub: &crate::db::DbSubscription,
+    all_subs: &[crate::db::DbSubscription],
+    batch: &'a SubscriptionScripts,
+) -> anyhow::Result<Vec<SubscriptionReview<'a>>> {
+    let grants: HashMap<_, _> = st
+        .db
+        .load_subscription_script_grants(sub.id, &sub.url)?
+        .into_iter()
+        .map(|(path, source, domains)| (path, (source, domains)))
+        .collect();
+    // Old JSON manifests did not record each script URL, so their child sources
+    // cannot be recovered. GitHub and single-script subscriptions have known paths.
+    let legacy = !sub.url.ends_with(".json")
+        && st
+            .db
+            .may_use_legacy_subscription_scripts(sub.id, &sub.url)?;
+    let mut pending = Vec::new();
+    for script in &batch.scripts {
+        let name = &script.review.name;
+        let domains = sorted_domains(&script.review.domains);
+        let path = plugin_mgr::script_path(&st.config.global.plugins_dir, name)?;
+        let installed_domains = std::fs::metadata(&path)
+            .ok()
+            .filter(|meta| meta.len() <= MAX_GITHUB_SCRIPT_BYTES as u64)
+            .and_then(|_| std::fs::read_to_string(path).ok())
+            .and_then(|script| crate::domains::parse(&script).ok())
+            .map(|domains| sorted_domains(&domains));
+        let matches_installed = installed_domains.as_ref() == Some(&domains);
+        if matches_installed {
+            let bound = grants.get(name).is_some_and(|(source, granted)| {
+                source == &script.source && sorted_domains(granted) == domains
+            });
+            if bound
+                || (legacy
+                    && !all_subs
+                        .iter()
+                        .any(|other| other.id != sub.id && subscription_claims_script(other, name))
+                    && !st.db.subscription_script_has_grant(name)?)
+            {
+                continue;
+            }
+        }
+        // Include both source URLs and the subscription ID so an in-flight
+        // approval cannot be reused after changing the subscription source.
+        let sha256 =
+            sha256_hex(&json!([sub.id, sub.url, script.source, script.review.sha256]).to_string());
+        let review = ScriptReview {
+            name: name.clone(),
+            domains,
+            sha256,
+        };
+        pending.push(SubscriptionReview {
+            review,
+            source: &script.source,
+        });
+    }
+    Ok(pending)
+}
+
+fn subscription_claims_script(sub: &crate::db::DbSubscription, name: &str) -> bool {
+    if let Some((_, repo)) = parse_github_repo(&sub.url) {
+        return name
+            .split_once('/')
+            .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case(&repo));
+    }
+    sub.url.ends_with(".json")
+        || name
+            .strip_suffix(".js")
+            .is_some_and(|path| path == sub.name.trim_end_matches(".js"))
+}
+
+fn permission_fingerprint(
+    sub: &crate::db::DbSubscription,
+    pending: &[SubscriptionReview<'_>],
+) -> String {
+    let mut scopes: Vec<_> = pending
+        .iter()
+        .map(|item| {
+            (
+                &item.review.name,
+                item.source,
+                sorted_domains(&item.review.domains),
+            )
+        })
+        .collect();
+    scopes.sort_unstable();
+    sha256_hex(&json!([sub.url, scopes]).to_string())
+}
+
+fn subscription_state_error(st: &WebState, id: i64, err: anyhow::Error) -> Response {
+    tracing::warn!(subscription_id = id, %err, "无法更新订阅授权状态");
+    let status = "同步失败：无法更新订阅授权状态";
+    let _ = st.db.update_subscription_sync(id, status);
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "ok": false, "error": status })),
+    )
+        .into_response()
 }
 
 async fn sync_sub(
@@ -1241,15 +1363,47 @@ async fn sync_sub(
             }
         }
     };
-    let _sync_guard = SUBSCRIPTION_SYNC_LOCK.lock().await;
-    let subs = st.db.list_subscriptions().unwrap_or_default();
-    let Some(sub) = subs.into_iter().find(|s| s.id == id) else {
+    sync_subscription(st, id, approvals, false).await
+}
+
+pub async fn auto_sync_subscription(st: WebState, id: i64) {
+    let response = sync_subscription(st, id, ScriptApprovals::default(), true).await;
+    if response.status().is_server_error() {
+        tracing::warn!(subscription_id = id, status = %response.status(), "订阅自动同步失败");
+    }
+}
+
+async fn sync_subscription(
+    st: WebState,
+    id: i64,
+    approvals: ScriptApprovals,
+    automatic: bool,
+) -> Response {
+    let guard = SUBSCRIPTION_SYNC_LOCK.lock().await;
+    if st.config.global.lock_plugins || st.config.global.plugin_env.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let subs = match st.db.list_subscriptions() {
+        Ok(subs) => subs,
+        Err(err) => {
+            tracing::warn!(%err, "无法读取订阅");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let Some(sub) = subs.iter().find(|s| s.id == id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "订阅不存在" })),
         )
             .into_response();
     };
+    if automatic
+        && !(sub.enabled
+            && sub.auto_sync
+            && crate::scheduler::subscription_sync_due(sub.last_sync_at.as_deref()))
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
 
     let mut batch = SubscriptionScripts::default();
     let mut revision = None;
@@ -1295,7 +1449,7 @@ async fn sync_sub(
                 let task = (content.contains("export async function run")
                     || content.contains("export function run"))
                 .then(SubscriptionTask::default);
-                batch.add(name, content, task)?;
+                batch.add(name, content, &sub.url, task)?;
             }
         } else if sub.url.ends_with(".json") {
             let client = reqwest::Client::builder()
@@ -1312,7 +1466,7 @@ async fn sync_sub(
                     cron: item.cron,
                     jitter_secs: item.jitter_secs,
                 };
-                batch.add(name, content, Some(task))?;
+                batch.add(name, content, &item.url, Some(task))?;
             }
         } else {
             let (name, content) = plugin_mgr::fetch_plugin(&sub.url, Some(&sub.name)).await?;
@@ -1320,7 +1474,7 @@ async fn sync_sub(
                 plugin: Some(sub.name.clone()),
                 ..Default::default()
             };
-            batch.add(name, content, Some(task))?;
+            batch.add(name, content, &sub.url, Some(task))?;
         }
         anyhow::ensure!(!batch.scripts.is_empty(), "订阅中没有匹配的脚本");
         for script in &batch.scripts {
@@ -1339,17 +1493,61 @@ async fn sync_sub(
         )
             .into_response();
     }
-    if let Some(response) = pending_script_review(
-        batch.scripts.iter().map(|script| &script.review),
-        &approvals.approvals,
-    ) {
+    let pending = match subscription_reviews(&st, sub, &subs, &batch) {
+        Ok(pending) => pending,
+        Err(err) => return subscription_state_error(&st, id, err),
+    };
+    if automatic && !pending.is_empty() {
+        let status = format!("待授权：{} 个脚本需要确认域名权限", pending.len());
+        let fingerprint = permission_fingerprint(sub, &pending);
+        let notify = match st.db.record_subscription_pending(id, &fingerprint, &status) {
+            Ok(notify) => notify,
+            Err(err) => return subscription_state_error(&st, id, err),
+        };
+        drop(guard);
+        if notify {
+            let body = pending
+                .iter()
+                .map(|item| {
+                    let review = &item.review;
+                    let domains = if review.domains.is_empty() {
+                        "无".to_owned()
+                    } else {
+                        review.domains.join(", ")
+                    };
+                    format!("{}（域名：{}）", review.name, domains)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let notify_cfg = st.db.get_notify_config(&st.config.notify);
+            Notifier::new(notify_cfg)
+                .send(&format!("订阅待授权 {}", sub.name), &body)
+                .await;
+        }
+        return Json(json!({ "ok": false, "status": status })).into_response();
+    }
+    let pending_reviews = pending.iter().map(|pending| &pending.review);
+    if pending.is_empty() && !approvals.approvals.is_empty() {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "订阅授权清单已变化，请重新同步" })),
+        )
+            .into_response();
+    }
+    if let Some(response) = pending_script_review(pending_reviews, &approvals.approvals) {
         return response;
+    }
+    if let Err(err) = st.db.save_subscription_script_grants(id, &sub.url, &[]) {
+        return subscription_state_error(&st, id, err);
     }
     let total = batch.scripts.len();
     let mut installed = 0;
     let mut tasks = 0;
     let mut failures = 0;
     for script in batch.scripts {
+        if let Err(err) = st.db.clear_subscription_script_grant(&script.review.name) {
+            return subscription_state_error(&st, id, err);
+        }
         let path = match plugin_mgr::write_script(
             &st.config.global.plugins_dir,
             &script.review.name,
@@ -1362,6 +1560,10 @@ async fn sync_sub(
                 continue;
             }
         };
+        let grant = (script.review.name.clone(), script.source, sorted_domains(&script.review.domains));
+        if let Err(err) = st.db.save_subscription_script_grants(id, &sub.url, &[grant]) {
+            return subscription_state_error(&st, id, err);
+        }
         installed += 1;
         if let Some(task) = script.task.filter(|_| sub.auto_add_cron) {
             let plugin = task
@@ -1397,6 +1599,11 @@ async fn sync_sub(
             } else {
                 failures += 1;
             }
+        }
+    }
+    if failures == 0 {
+        if let Err(err) = st.db.clear_subscription_pending(id) {
+            return subscription_state_error(&st, id, err);
         }
     }
     let result = if failures == 0 { "成功" } else { "失败" };
@@ -1515,6 +1722,11 @@ async fn save_script(
     if let Some(response) = pending_script_review([&review], &body.approvals) {
         return response;
     }
+    let _sync_guard = SUBSCRIPTION_SYNC_LOCK.lock().await;
+    if let Err(err) = st.db.clear_subscription_script_grant(&filename) {
+        tracing::warn!(%err, "无法更新脚本授权来源");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     match plugin_mgr::write_script(&st.config.global.plugins_dir, &filename, &body.content) {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         Err(err) => (
@@ -1539,9 +1751,14 @@ async fn delete_script(
     let Some(filename) = sanitize_script_name(&name) else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "非法文件名" }))).into_response();
     };
+    let _sync_guard = SUBSCRIPTION_SYNC_LOCK.lock().await;
     let Ok(path) = plugin_mgr::script_path(&st.config.global.plugins_dir, &filename) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if let Err(err) = st.db.clear_subscription_script_grant(&filename) {
+        tracing::warn!(%err, "无法更新脚本授权来源");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     let _ = std::fs::remove_file(path);
     Json(json!({ "ok": true })).into_response()
 }
