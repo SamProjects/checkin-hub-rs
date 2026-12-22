@@ -512,6 +512,10 @@ export default function App() {
       cron: t?.cron || "15 8 * * *",
       labels: t?.labels || "未分类",
       subscription_name: t?.subscription_name || "",
+      notify_success: t?.notify_success ?? true,
+      notify_failure: t?.notify_failure ?? true,
+      max_retries: t?.max_retries ?? 0,
+      retry_cron: t?.retry_cron ?? "",
       jitter_val: t ? (t.jitter_secs || 0) / mult : 120,
       jitter_unit: unit,
     });
@@ -520,6 +524,16 @@ export default function App() {
   const saveTask = async (e: React.FormEvent) => {
     e.preventDefault();
     const mult = taskModal.jitter_unit === "h" ? 3600 : taskModal.jitter_unit === "m" ? 60 : 1;
+    const maxRetries = Number(taskModal.max_retries);
+    const retryCron = taskModal.retry_cron.trim();
+    if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 10) {
+      toast("追加重试次数须为 0 到 10 的整数");
+      return;
+    }
+    if (maxRetries > 0 && ![5, 6].includes(retryCron.split(/\s+/).length)) {
+      toast("开启重试时须填写 5 段或 6 段的重试 Cron");
+      return;
+    }
     const payload = {
       name: taskModal.name.trim(),
       args: taskModal.argsText === "" ? [] : taskModal.argsText.split("\n"),
@@ -529,7 +543,10 @@ export default function App() {
       command: taskModal.task_type === "exec" ? taskModal.command.trim() || null : null,
       cron: taskModal.cron.trim(),
       labels: taskModal.labels.trim() || "未分类",
-      subscription_name: taskModal.subscription_name.trim() || null,
+      notify_success: taskModal.notify_success,
+      notify_failure: taskModal.notify_failure,
+      max_retries: maxRetries,
+      retry_cron: maxRetries > 0 ? retryCron : "",
       jitter_secs: Math.round((Number(taskModal.jitter_val) || 0) * mult),
       jitter_unit: taskModal.jitter_unit,
     };
@@ -754,7 +771,11 @@ export default function App() {
                       <td><strong>{t.name}</strong> {!t.enabled && <span className="badge neutral">停用</span>}
                         <small>{[t.plugin || t.command, t.subscription_name, t.labels].filter(Boolean).join(" · ")}</small></td>
                       <td data-label="计划"><span className="mono">{t.cron}</span><small>延迟 {fmtJitter(t.jitter_secs, t.jitter_unit)}</small></td>
-                      <td data-label="下次计划">{localTime(t.next_run_at)}</td>
+                      <td data-label="下次计划">
+                        {localTime(t.next_run_at)}
+                        {t.retry_at && <small>下次重试 {localTime(t.retry_at)}</small>}
+                        {(t.retry_at || t.retry_count > 0) && <small>已重试 {t.retry_count ?? 0} 次</small>}
+                      </td>
                       <td data-label="最近执行">{t.last_status ? <><span className={`badge ${t.last_status === "ok" ? "ok" : "fail"}`}>{t.last_status === "ok" ? "成功" : "失败"}</span> {fmtMs(t.last_duration_ms)}</> : "暂无记录"}<small>{localTime(t.last_run_at)}</small></td>
                       <td><div className="task-actions">
                         <button className="btn sm primary" disabled={t.active} onClick={() => runTask(t)}><Play size={12} /> {t.active ? "已排队或执行中" : "运行"}</button>
@@ -1122,12 +1143,36 @@ export default function App() {
               <textarea value={taskModal.argsText} onChange={e => setTaskModal({...taskModal, argsText: e.target.value})} /></div>}
             <div className="field"><label>超时（秒）</label><input required type="number" min="1" value={taskModal.timeout} onChange={e => setTaskModal({...taskModal, timeout: e.target.value})} /></div>
             <div className="field"><label>Cron 表达式（5、6 或 7 段）</label><input type="text" className="mono" value={taskModal.cron} onChange={e => setTaskModal({ ...taskModal, cron: e.target.value })} required /></div>
-            <div className="field"><label>标签 / 关联订阅</label>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                <input type="text" value={taskModal.labels} onChange={e => setTaskModal({ ...taskModal, labels: e.target.value })} placeholder="标签" />
-                <input type="text" value={taskModal.subscription_name} onChange={e => setTaskModal({ ...taskModal, subscription_name: e.target.value })} placeholder="关联订阅 (选填)" />
+            <div className="field"><label htmlFor="task-labels">标签</label>
+              <input id="task-labels" type="text" value={taskModal.labels} onChange={e => setTaskModal({ ...taskModal, labels: e.target.value })} />
+            </div>
+            {taskModal.subscription_name && (
+              <div className="field"><label htmlFor="task-subscription">订阅来源</label>
+                <input id="task-subscription" type="text" value={taskModal.subscription_name} readOnly />
+              </div>
+            )}
+            <div className="field">
+              <div>任务通知</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 16 }}>
+                <label><input type="checkbox" checked={taskModal.notify_success}
+                  onChange={e => setTaskModal({ ...taskModal, notify_success: e.target.checked })} /> 成功时通知</label>
+                <label><input type="checkbox" checked={taskModal.notify_failure}
+                  onChange={e => setTaskModal({ ...taskModal, notify_failure: e.target.checked })} /> 失败时通知</label>
               </div>
             </div>
+            <div className="field">
+              <label htmlFor="task-max-retries">失败后追加重试次数（0 为关闭，最多 10 次）</label>
+              <input id="task-max-retries" type="number" min={0} max={10} step={1} required
+                value={taskModal.max_retries} onChange={e => setTaskModal({ ...taskModal, max_retries: e.target.value })} />
+              <small>仅定时任务失败后重试，只会安排在下一次正常计划时间之前。通知按最终结果发送。重试可能重复执行任务。</small>
+            </div>
+            {Number(taskModal.max_retries) > 0 && (
+              <div className="field">
+                <label htmlFor="task-retry-cron">重试 Cron（5 或 6 段）</label>
+                <input id="task-retry-cron" type="text" className="mono" required placeholder="*/15 * * * *"
+                  value={taskModal.retry_cron} onChange={e => setTaskModal({ ...taskModal, retry_cron: e.target.value })} />
+              </div>
+            )}
             <div className="field"><label>随机浮动时间 (避免集中触发被风控)</label>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 110px", gap: 8 }}>
                 <input type="number" min={0} step="any" value={taskModal.jitter_val} onChange={e => setTaskModal({ ...taskModal, jitter_val: Number(e.target.value) })} />
