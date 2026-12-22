@@ -221,6 +221,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN stagger_mins INTEGER NOT NULL DEFAULT 15", []);
         let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN selected_plugins_json TEXT NOT NULL DEFAULT '[]'", []);
 
+        migrate_subscription_script_grants(&mut conn)?;
         crate::vault::attach(&mut conn, data_dir, false)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -637,6 +638,136 @@ impl Database {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    pub fn load_subscription_script_grants(
+        &self,
+        id: i64,
+        url: &str,
+    ) -> Result<Vec<(String, String, Vec<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT g.path, g.script_url, g.domains_json
+             FROM subscription_script_grants g JOIN subscriptions s ON s.id = g.subscription_id
+             WHERE s.id = ?1 AND s.url = ?2 AND g.subscription_url = s.url",
+        )?;
+        let rows = stmt.query_map(params![id, url], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (path, script_url, domains) = row?;
+            Ok((path, script_url, serde_json::from_str(&domains)?))
+        })
+        .collect()
+    }
+
+    pub fn save_subscription_script_grants(
+        &self,
+        id: i64,
+        url: &str,
+        grants: &[(String, String, Vec<String>)],
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM subscriptions WHERE id = ?1 AND url = ?2)",
+            params![id, url],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(current, "订阅来源已变更");
+        for (path, script_url, domains) in grants {
+            let mut domains = domains.clone();
+            domains.sort_unstable();
+            domains.dedup();
+            tx.execute(
+                "INSERT OR IGNORE INTO subscription_script_history (path) VALUES (?1)",
+                [path],
+            )?;
+            tx.execute(
+                "INSERT INTO subscription_script_grants
+                     (path, subscription_id, subscription_url, script_url, domains_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(path) DO UPDATE SET subscription_id = excluded.subscription_id,
+                     subscription_url = excluded.subscription_url, script_url = excluded.script_url,
+                     domains_json = excluded.domains_json",
+                params![path, id, url, script_url, serde_json::to_string(&domains)?],
+            )?;
+        }
+        tx.execute("DELETE FROM subscription_legacy_grants WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn may_use_legacy_subscription_scripts(&self, id: i64, url: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM subscription_legacy_grants g
+             JOIN subscriptions s ON g.id = s.id AND g.url = s.url
+             WHERE g.id = ?1 AND g.url = ?2)",
+            params![id, url],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Whether a path has been bound or explicitly changed since migration.
+    pub fn subscription_script_has_grant(&self, path: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM subscription_script_history WHERE path = ?1)",
+            [path],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn clear_subscription_script_grant(&self, path: &str) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO subscription_script_history (path) VALUES (?1)",
+            [path],
+        )?;
+        tx.execute(
+            "DELETE FROM subscription_script_grants WHERE path = ?1",
+            [path],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_subscription_pending(
+        &self,
+        id: i64,
+        fingerprint: &str,
+        status: &str,
+    ) -> Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "INSERT INTO subscription_pending_review (id, fingerprint)
+             SELECT id, ?2 FROM subscriptions WHERE id = ?1
+             ON CONFLICT(id) DO UPDATE SET fingerprint = excluded.fingerprint
+             WHERE fingerprint <> excluded.fingerprint",
+            params![id, fingerprint],
+        )?;
+        tx.execute(
+            "UPDATE subscriptions SET last_status = ?1, last_sync_at = ?2 WHERE id = ?3",
+            params![status, Utc::now().to_rfc3339(), id],
+        )?;
+        tx.commit()?;
+        Ok(changed != 0)
+    }
+
+    pub fn clear_subscription_pending(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM subscription_pending_review WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_subscription_sync(&self, id: i64, status: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         let now = Utc::now().to_rfc3339();
@@ -889,9 +1020,141 @@ fn map_log(r: &rusqlite::Row<'_>) -> rusqlite::Result<DbRunLog> {
 }
 
 
+fn migrate_subscription_script_grants(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_snapshot: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'subscription_legacy_grants')",
+        [], |row| row.get(0),
+    )?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS subscription_script_grants (
+             path TEXT PRIMARY KEY,
+             subscription_id INTEGER NOT NULL,
+             subscription_url TEXT NOT NULL,
+             script_url TEXT NOT NULL,
+             domains_json TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS subscription_script_grants_id
+             ON subscription_script_grants (subscription_id);
+         CREATE TABLE IF NOT EXISTS subscription_script_history (
+             path TEXT PRIMARY KEY
+         );
+         CREATE TABLE IF NOT EXISTS subscription_legacy_grants (
+             id INTEGER PRIMARY KEY,
+             url TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS subscription_pending_review (
+             id INTEGER PRIMARY KEY,
+             fingerprint TEXT NOT NULL
+         );
+         CREATE TRIGGER IF NOT EXISTS revoke_subscription_source_on_edit
+             AFTER UPDATE OF url ON subscriptions WHEN OLD.url <> NEW.url
+         BEGIN
+             DELETE FROM subscription_script_grants WHERE subscription_id = OLD.id;
+             DELETE FROM subscription_legacy_grants WHERE id = OLD.id;
+             DELETE FROM subscription_pending_review WHERE id = OLD.id;
+             UPDATE subscriptions SET last_sync_at = NULL, last_status = NULL WHERE id = NEW.id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS revoke_subscription_source_on_delete
+             AFTER DELETE ON subscriptions
+         BEGIN
+             DELETE FROM subscription_script_grants WHERE subscription_id = OLD.id;
+             DELETE FROM subscription_legacy_grants WHERE id = OLD.id;
+             DELETE FROM subscription_pending_review WHERE id = OLD.id;
+         END;",
+    )?;
+    if !has_snapshot {
+        tx.execute(
+            "INSERT INTO subscription_legacy_grants (id, url)
+             SELECT id, url FROM subscriptions WHERE last_sync_at IS NOT NULL AND (
+                 last_status LIKE '同步成功 %' OR last_status LIKE '同步成功:%'
+                 OR last_status LIKE '仓库同步成功:%' OR last_status LIKE '仓库同步成功 [%'
+                 OR last_status LIKE '多任务同步成功 (%'
+             )",
+            [],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_grants_are_bound_to_path_and_source() -> Result<()> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE subscriptions (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT, last_sync_at TEXT, last_status TEXT
+             );
+             INSERT INTO subscriptions (url,last_sync_at,last_status)
+             VALUES ('one', 'now', '同步成功 [abc]: 1/1 个脚本'),
+                    ('two', 'now', '同步失败: 请求失败'),
+                    ('legacy', 'now', '仓库同步成功 [abc]: 1/1 个脚本');",
+        )?;
+        migrate_subscription_script_grants(&mut conn)?;
+        let db = Database {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        assert!(db.may_use_legacy_subscription_scripts(1, "one")?);
+        assert!(!db.may_use_legacy_subscription_scripts(2, "two")?);
+        assert!(db.may_use_legacy_subscription_scripts(3, "legacy")?);
+        db.conn.lock().unwrap().execute_batch(
+            "UPDATE subscriptions SET url = 'edited' WHERE id = 3;
+             UPDATE subscriptions SET url = 'legacy' WHERE id = 3;",
+        )?;
+        assert!(!db.may_use_legacy_subscription_scripts(3, "legacy")?);
+        assert!(db.record_subscription_pending(1, "first", "pending")?);
+        assert!(!db.record_subscription_pending(1, "first", "pending again")?);
+        assert!(db.record_subscription_pending(1, "second", "new pending")?);
+        db.clear_subscription_pending(1)?;
+        assert!(db.record_subscription_pending(1, "second", "new pending")?);
+
+        let grant = (
+            "test.js".to_owned(),
+            "child".to_owned(),
+            vec!["example.com".to_owned()],
+        );
+        db.save_subscription_script_grants(1, "one", &[grant.clone()])?;
+        assert!(!db.may_use_legacy_subscription_scripts(1, "one")?);
+        assert_eq!(
+            db.load_subscription_script_grants(1, "one")?,
+            [grant.clone()]
+        );
+        assert!(db.load_subscription_script_grants(1, "two")?.is_empty());
+        db.save_subscription_script_grants(2, "two", &[grant.clone()])?;
+        assert!(db.load_subscription_script_grants(1, "one")?.is_empty());
+        assert_eq!(
+            db.load_subscription_script_grants(2, "two")?,
+            [grant.clone()]
+        );
+        {
+            let mut conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE subscriptions SET url = 'changed' WHERE id = 2;
+                UPDATE subscriptions SET url = 'two' WHERE id = 2;
+                INSERT INTO subscriptions (url,last_sync_at,last_status)
+                VALUES ('three', 'now', '同步成功: 1/1 scripts');",
+            )?;
+            migrate_subscription_script_grants(&mut conn)?;
+        }
+        assert!(db.load_subscription_script_grants(2, "two")?.is_empty());
+        assert!(!db.may_use_legacy_subscription_scripts(4, "three")?);
+        assert!(db.subscription_script_has_grant("test.js")?);
+        assert!(db
+            .save_subscription_script_grants(2, "changed", &[grant.clone()])
+            .is_err());
+        db.save_subscription_script_grants(2, "two", &[grant.clone()])?;
+        db.clear_subscription_script_grant("test.js")?;
+        assert!(db.load_subscription_script_grants(2, "two")?.is_empty());
+        assert!(db.subscription_script_has_grant("test.js")?);
+        db.save_subscription_script_grants(2, "two", &[grant])?;
+        db.delete_subscription(2)?;
+        assert!(db.load_subscription_script_grants(2, "two")?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn subscription_sync_preserves_edits_and_rejects_other_sources() -> Result<()> {
