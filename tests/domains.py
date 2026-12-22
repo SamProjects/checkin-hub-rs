@@ -5,6 +5,7 @@ import json
 import re
 import secrets
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,12 @@ def fixture_server():
             self.end_headers()
             self.wfile.write(responses[self.path].encode("utf-8"))
 
+        def do_POST(self):
+            message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, message))
+            self.send_response(200)
+            self.end_headers()
+
         def log_message(self, format, *args):
             pass
 
@@ -44,7 +51,7 @@ def fixture_server():
 
 
 @contextmanager
-def daemon(binary, config):
+def daemon(binary, config, user):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -97,14 +104,13 @@ def daemon(binary, config):
             if process.poll() is not None:
                 output.seek(0)
                 raise AssertionError(output.read().decode(errors="replace"))
-            token = request(
-                "auth/setup",
-                {
-                    "username": "fixture",
-                    "password": secrets.token_hex(),
-                    "setup_code": (config.parent / "setup-code").read_text().strip(),
-                },
-            )["token"]
+            setup = config.parent / "setup-code"
+            if request("auth/status")["initialized"]:
+                token = request("auth/login", user)["token"]
+            else:
+                token = request(
+                    "auth/setup", dict(user, setup_code=setup.read_text().strip())
+                )["token"]
 
             def api(path, payload=None, *, method=None):
                 return request(path, payload, method=method, token=token)
@@ -163,6 +169,25 @@ def check_single_subscription(api, origin, responses, plugins):
     assert api(sync, {"approvals": [pending]})["ok"] is True
     assert dest.read_bytes() == updated.encode()
 
+    responses["/source.js"] = updated + "// approved domain, new code\n"
+    assert api(sync, method="POST")["ok"] is True
+    assert dest.read_text() == responses["/source.js"]
+
+    # A different URL requires fresh approval even for identical bytes.
+    responses["/other.js"] = updated
+    api(
+        f"subscriptions/{subscription}",
+        {"name": "single", "url": origin + "/other.js", "auto_add_cron": False},
+        method="PUT",
+    )
+    approval = review(api(sync, method="POST"), domains)["single.js"]
+    assert approval != pending
+    assert review(api(sync, {"approvals": [pending]}), domains) == {"single.js": approval}
+    assert dest.read_text() == responses["/source.js"]
+    assert api(sync, {"approvals": [approval]})["ok"] is True
+    assert dest.read_text() == updated
+    return subscription
+
 
 def check_manifest_subscription(api, origin, responses, plugins):
     sources = {
@@ -214,19 +239,47 @@ def check_manifest_subscription(api, origin, responses, plugins):
     tasks = api("tasks")
     assert {task["name"] for task in tasks} >= {f"manifest-{name}" for name in sources}
 
+    task = next(task for task in tasks if task["name"] == "manifest-first.js")
+    edited = dict(task, cron="17 13 * * *", jitter_secs=7, jitter_unit="m", enabled=False)
+    api(f"tasks/{task['id']}", edited, method="PUT")
+
+    responses["/first.js"] += "// same domains\n"
+    responses["/second.js"] = script("added.example", "new capability")
+    pending = review(api(sync, method="POST"), {"second.js": ["added.example"]})
+    for name, source in sources.items():
+        assert (plugins / name).read_text() == source
+    assert api(sync, {"approvals": list(pending.values())})["ok"] is True
+    assert api(sync, method="POST")["ok"] is True
+    assert (plugins / "first.js").read_text() == responses["/first.js"]
+
+    entries = json.loads(responses["/manifest.json"])
+    entries[1]["url"] = origin + "/replacement.js"
+    responses["/manifest.json"] = json.dumps(entries)
+    responses["/replacement.js"] = responses["/second.js"]
+    pending = review(api(sync, method="POST"), {"second.js": ["added.example"]})
+    assert api(sync, {"approvals": list(pending.values())})["ok"] is True
+
+    installed_tasks = api("tasks")
+    assert {row["id"] for row in installed_tasks} == {row["id"] for row in tasks}
+    preserved = next(row for row in installed_tasks if row["id"] == task["id"])
+    for field in ("cron", "jitter_secs", "jitter_unit", "enabled"):
+        assert preserved[field] == edited[field], preserved
+    return subscription
+
 
 def check_script_edit(api, plugins):
-    dest = plugins / "single.js"
-    original = dest.read_bytes()
+    dest = plugins / "editor.js"
+    original = script("none", "local script").encode()
+    dest.write_bytes(original)
     edited = script("edited.example", "first edit")
-    body = {"name": "single", "content": edited}
-    domains = {"single.js": ["edited.example"]}
-    approval = review(api("scripts", body), domains)["single.js"]
+    body = {"name": "editor", "content": edited}
+    domains = {"editor.js": ["edited.example"]}
+    approval = review(api("scripts", body), domains)["editor.js"]
     assert dest.read_bytes() == original
 
     edited += "// changed after edit review\n"
     body["content"] = edited
-    pending = review(api("scripts", dict(body, approvals=[approval])), domains)["single.js"]
+    pending = review(api("scripts", dict(body, approvals=[approval])), domains)["editor.js"]
     assert pending != approval
     assert dest.read_bytes() == original
     assert api("scripts", dict(body, approvals=[pending]))["ok"] is True
@@ -241,9 +294,21 @@ def check_runtime(api, requests):
     assert "/runtime-probe" not in requests, requests
 
 
+def enable_automatic_sync(api, subscription, origin):
+    payload = {
+        "name": "single",
+        "url": origin + "/other.js",
+        "auto_add_cron": False,
+        "auto_sync": True,
+    }
+    api(f"subscriptions/{subscription}", payload, method="PUT")
+    api("notify", {"bark": {"enabled": True, "url": origin + "/notification"}}, method="PUT")
+
+
 def main(binary):
     with tempfile.TemporaryDirectory() as directory, fixture_server() as fixture:
         origin, responses, requests = fixture
+        user = {"username": "fixture", "password": secrets.token_hex()}
         responses["/runtime-probe"] = "loopback fixture"
         config = Path(directory, "demo.toml")
         plugins = Path(directory, "scripts")
@@ -272,12 +337,39 @@ export async function run(ctx) {{
 }}
 """
         )
-        with daemon(binary, config) as api:
-            check_single_subscription(api, origin, responses, plugins)
-            check_manifest_subscription(api, origin, responses, plugins)
+        with daemon(binary, config, user) as api:
+            single = check_single_subscription(api, origin, responses, plugins)
+            manifest = check_manifest_subscription(api, origin, responses, plugins)
             check_script_edit(api, plugins)
             check_runtime(api, requests)
-    print("通过：订阅和编辑审批、内容变更拒绝、运行时网络拦截与安全警报")
+        with daemon(binary, config, user) as api:
+            assert api(f"subscriptions/{manifest}/sync", method="POST")["ok"] is True
+            enable_automatic_sync(api, single, origin)
+            old = (plugins / "single.js").read_bytes()
+        with sqlite3.connect(config.parent / "checkin.db") as database:
+            database.execute(
+                "UPDATE subscriptions SET last_sync_at=? WHERE id=?",
+                ("2000-01-01T00:00:00+00:00", single),
+            )
+        responses["/other.js"] = script("changed.example", "requires consent")
+        with daemon(binary, config, user) as api:
+            for _ in range(100):
+                row = next(row for row in api("subscriptions") if row["id"] == single)
+                notifications = [
+                    item[1]
+                    for item in requests
+                    if isinstance(item, tuple) and item[0] == "/notification"
+                ]
+                if (row.get("last_status") or "").startswith("待授权") and notifications:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError((row, requests))
+            assert row["auto_sync"] is True
+            assert (plugins / "single.js").read_bytes() == old
+            assert any("待授权" in json.dumps(msg, ensure_ascii=False) for msg in notifications)
+
+    print("通过：订阅权限、自动同步待授权通知、任务设置保留、脚本编辑和运行时拦截")
 
 
 if __name__ == "__main__":
