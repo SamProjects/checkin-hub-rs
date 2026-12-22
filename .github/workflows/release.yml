@@ -107,7 +107,7 @@ jobs:
             cp config.example.toml config.toml
             echo "已初始化 config.toml"
           fi
-          exec ./checkin-hub-rs -c config.toml daemon --port 5700
+          exec ./checkin-hub-rs -c config.toml daemon
           EOF
           cp scripts/{install,register-services,update-trigger,install-openwrt-update,install-systemd-update,openwrt-update}.sh dist/
           mkdir -p dist/docs
@@ -122,7 +122,7 @@ jobs:
           cp target/${{ matrix.target }}/release/checkin-hub-rs.exe dist/
           cp config.example.toml README.md dist/
           cp -r plugins dist/
-          printf '@echo off\r\nchcp 65001 >nul\r\nif not exist config.toml (\r\n  copy config.example.toml config.toml >nul\r\n  echo 已初始化 config.toml\r\n)\r\necho Starting checkin-hub-rs on http://127.0.0.1:5700 ...\r\ncheckin-hub-rs.exe -c config.toml daemon --port 5700\r\npause\r\n' > dist/start.bat
+          printf '@echo off\r\nchcp 65001 >nul\r\nif not exist config.toml (\r\n  copy config.example.toml config.toml >nul\r\n  echo 已初始化 config.toml\r\n)\r\necho Starting checkin-hub-rs ...\r\ncheckin-hub-rs.exe -c config.toml daemon\r\npause\r\n' > dist/start.bat
           (cd dist && zip -rq ../checkin-hub-rs-${{ matrix.target }}.zip .)
 
       - name: Record Linux package digest
