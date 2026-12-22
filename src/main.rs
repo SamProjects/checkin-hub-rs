@@ -10,6 +10,8 @@ mod privilege;
 mod runner;
 mod scheduler;
 mod store;
+#[cfg(target_os = "linux")]
+mod updater;
 mod vault;
 mod web;
 
@@ -128,6 +130,23 @@ fn embedded_update_key(key: Option<&str>) -> Result<(&str, &str)> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|arg| arg == "maintenance") {
+            let args = args
+                .map(|arg| {
+                    arg.into_string()
+                        .map_err(|_| anyhow!("invalid maintenance argument"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let code = updater::run(&args)?;
+            if code != 0 {
+                std::process::exit(i32::from(code));
+            }
+            return Ok(());
+        }
+    }
     let mut cli = Cli::parse();
     if cli.print_update_key {
         anyhow::ensure!(
@@ -279,7 +298,8 @@ async fn run(cli: Cli, command: Commands) -> Result<()> {
                 PluginAction::Add { url, name } => {
                     use std::io::Write;
 
-                    let (filename, source) = plugin_mgr::fetch_plugin(&url, name.as_deref()).await?;
+                    let (filename, source) =
+                        plugin_mgr::fetch_plugin(&url, name.as_deref()).await?;
                     plugin_mgr::script_path(&plugins_dir, &filename)?;
                     let domains = domains::parse(&source)?;
                     println!("插件：{filename}");
@@ -303,7 +323,6 @@ async fn run(cli: Cli, command: Commands) -> Result<()> {
         }
     }
 }
-
 
 #[cfg(test)]
 mod update_key_tests {

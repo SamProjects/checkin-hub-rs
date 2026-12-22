@@ -2,7 +2,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::io;
 
-fn parse_ids(value: &str) -> Result<(u32, u32)> {
+pub fn parse_ids(value: &str) -> Result<(u32, u32)> {
     let (uid, gid) = value.split_once(':').context("--run-as requires UID:GID")?;
     let (uid, gid) = (uid.parse::<u32>()?, gid.parse::<u32>()?);
     // Linux treats -1 specially in setresuid/setresgid.

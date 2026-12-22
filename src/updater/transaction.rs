@@ -1,4 +1,4 @@
-use super::download;
+use super::{download, service_command};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const INSTALL_ROOT: &str = "/opt/checkin-hub-rs";
+pub const PROGRAM: &str = "/opt/checkin-hub-rs/bin/checkin-hub-rs";
 const RESTART: u8 = 42;
 const RESTART_ROLLBACK: u8 = 43;
 
@@ -22,22 +23,23 @@ struct Installation {
     bin: PathBuf,
     work: PathBuf,
     request: PathBuf,
+    service_ids: String,
 }
 
-fn directory(path: &Path, owner: u32, mode: u32) -> Result<fs::Metadata> {
+fn directory(path: &Path, owner: (u32, u32), mode: u32) -> Result<fs::Metadata> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
-        meta.is_dir() && meta.uid() == owner && meta.mode() & 0o7777 == mode,
+        meta.is_dir() && (meta.uid(), meta.gid()) == owner && meta.mode() & 0o7777 == mode,
         "unsafe directory: {}",
         path.display()
     );
     Ok(meta)
 }
 
-fn regular(path: &Path, owner: u32, mode: u32) -> Result<()> {
+fn regular(path: &Path, owner: (u32, u32), mode: u32) -> Result<()> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(
-        meta.is_file() && meta.uid() == owner && meta.mode() & 0o7777 == mode,
+        meta.is_file() && (meta.uid(), meta.gid()) == owner && meta.mode() & 0o7777 == mode,
         "unsafe file: {}",
         path.display()
     );
@@ -82,9 +84,20 @@ fn remove_if_present(path: &Path) -> Result<()> {
 }
 
 impl Installation {
-    fn open(root: &Path) -> Result<Self> {
-        // SAFETY: geteuid and getegid have no arguments or memory effects.
-        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    fn open(root: &Path, service_ids: &str) -> Result<Self> {
+        // SAFETY: these credential syscalls have no arguments.
+        ensure!(
+            unsafe {
+                (
+                    libc::getuid(),
+                    libc::geteuid(),
+                    libc::getgid(),
+                    libc::getegid(),
+                )
+            } == (0, 0, 0, 0),
+            "upgrade transactions require root:root"
+        );
+        let service_owner = crate::privilege::parse_ids(service_ids)?;
         for ancestor in root.ancestors().filter(|path| !path.as_os_str().is_empty()) {
             let meta = fs::symlink_metadata(ancestor)?;
             ensure!(
@@ -93,37 +106,26 @@ impl Installation {
                 ancestor.display()
             );
         }
+        let root_owner = (0, 0);
         let bin = root.join("bin");
-        let bin_meta = directory(&bin, uid, 0o755)?;
+        let bin_meta = directory(&bin, root_owner, 0o755)?;
         let work = bin.join(".work");
-        match fs::create_dir(&work) {
-            Ok(()) => fs::set_permissions(&work, fs::Permissions::from_mode(0o700))?,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
         ensure!(
-            directory(&work, uid, 0o700)?.dev() == bin_meta.dev(),
+            directory(&work, root_owner, 0o700)?.dev() == bin_meta.dev(),
             "upgrade work directory must share the binary filesystem"
         );
         let shared = root.join(".upgrade");
-        directory(&shared, 0, 0o755)?;
+        directory(&shared, root_owner, 0o755)?;
         let inbox = shared.join("inbox");
-        let meta = fs::symlink_metadata(&inbox)?;
-        ensure!(
-            meta.is_dir()
-                && meta.uid() != 0
-                && meta.uid() != uid
-                && meta.gid() == gid
-                && meta.mode() & 0o7777 == 0o770,
-            "unsafe upgrade inbox"
-        );
-        regular(&bin.join("checkin-hub-rs"), uid, 0o755)?;
-        regular(&bin.join("status"), uid, 0o644)?;
-        regular(&bin.join("version"), uid, 0o644)?;
+        directory(&inbox, service_owner, 0o700)?;
+        regular(&bin.join("checkin-hub-rs"), root_owner, 0o755)?;
+        regular(&bin.join("status"), root_owner, 0o644)?;
+        regular(&bin.join("version"), root_owner, 0o644)?;
         Ok(Self {
             bin,
             work,
             request: inbox.join("request"),
+            service_ids: service_ids.to_owned(),
         })
     }
 
@@ -258,7 +260,7 @@ impl Installation {
         let current = saved.strip_suffix('\n').unwrap_or(&saved);
         let old = version(current)?;
         let program = self.work.join("program");
-        let Some(next) = download::fetch(current, &program).await? else {
+        let Some(next) = download::fetch(current, &program, &self.service_ids).await? else {
             self.status("idle")?;
             self.cleanup()?;
             return Ok(0);
@@ -281,13 +283,31 @@ impl Installation {
         Ok(RESTART)
     }
 
+    async fn probe(&self, version: &str, port: u16) -> Result<bool> {
+        let command = service_command(&self.service_ids)?;
+        let status = tokio::process::Command::from(command)
+            .args([
+                "maintenance",
+                "probe",
+                &self.service_ids,
+                version,
+                &port.to_string(),
+            ])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status();
+        Ok(tokio::time::timeout(Duration::from_secs(35), status)
+            .await??
+            .success())
+    }
+
     async fn verify(&self, port: u16) -> Result<u8> {
         let Some(journal) = self.journal()? else {
             return Ok(0);
         };
         if let Journal::Switching { next, .. } = &journal {
             version(next)?;
-            if healthy(next, port).await.unwrap_or(false) {
+            if self.probe(next, port).await.unwrap_or(false) {
                 self.save_version(next)?;
                 self.status("success")?;
                 self.cleanup()?;
@@ -312,11 +332,7 @@ async fn healthy(expected: &str, port: u16) -> Result<bool> {
     let url = format!("http://127.0.0.1:{port}/api/auth/status");
     for attempt in 0..10 {
         let response = async {
-            let mut response = client
-                .get(&url)
-                .send()
-                .await?
-                .error_for_status()?;
+            let mut response = client.get(&url).send().await?.error_for_status()?;
             ensure!(
                 response.status().is_success(),
                 "unexpected health status code"
@@ -351,15 +367,14 @@ pub async fn ready(expected: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(command: &str, port: u16) -> Result<u8> {
-    let installation = Installation::open(Path::new(INSTALL_ROOT))?;
+pub async fn run(service_ids: &str, port: Option<u16>) -> Result<u8> {
+    let installation = Installation::open(Path::new(INSTALL_ROOT), service_ids)?;
     let Some(_lock) = installation.lock()? else {
         return Ok(0);
     };
-    match command {
-        "apply" => installation.apply().await,
-        "verify" => installation.verify(port).await,
-        _ => unreachable!(),
+    match port {
+        Some(port) => installation.verify(port).await,
+        None => installation.apply().await,
     }
 }
 
@@ -377,6 +392,7 @@ mod tests {
             bin: bin.clone(),
             work,
             request: bin.join("request"),
+            service_ids: "1:1".to_owned(),
         };
         let result = (|| -> Result<()> {
             fs::write(install.work.join("backup"), b"old executable")?;
