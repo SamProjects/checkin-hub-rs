@@ -487,6 +487,10 @@ struct TaskPayload {
     #[serde(default)]
     args: Option<Vec<String>>,
     cron: String,
+    retry_cron: Option<String>,
+    max_retries: Option<i64>,
+    notify_success: Option<bool>,
+    notify_failure: Option<bool>,
     #[serde(default)]
     jitter_secs: i64,
     #[serde(default = "default_unit")]
@@ -522,6 +526,27 @@ fn validate_task(config: &AppConfig, task: &TaskPayload, args: &[String]) -> Res
     }
 }
 
+fn task_retry_settings<'a>(
+    body: &'a TaskPayload,
+    previous: Option<(&'a str, i64)>,
+) -> anyhow::Result<(&'a str, i64)> {
+    let (old_cron, old_max) = previous.unwrap_or_default();
+    let retry_cron = body.retry_cron.as_deref().unwrap_or(old_cron).trim();
+    let max_retries = body.max_retries.unwrap_or(old_max);
+    anyhow::ensure!((0..=10).contains(&max_retries), "重试次数须为 0 到 10");
+    if retry_cron.is_empty() {
+        anyhow::ensure!(max_retries == 0, "启用重试时须填写重试 Cron");
+    } else {
+        anyhow::ensure!(
+            matches!(retry_cron.split_whitespace().count(), 5 | 6),
+            "重试 Cron 须包含 5 或 6 个字段"
+        );
+        crate::scheduler::parse_cron(retry_cron)
+            .map_err(|err| anyhow::anyhow!("重试 Cron 无效：{err}"))?;
+    }
+    Ok((retry_cron, max_retries))
+}
+
 async fn create_task(
     State(st): State<WebState>,
     headers: HeaderMap,
@@ -540,6 +565,16 @@ async fn create_task(
     if let Err(response) = validate_task(&st.config, &body, body.args.as_deref().unwrap_or_default()) {
         return response;
     }
+    let (retry_cron, max_retries) = match task_retry_settings(&body, None) {
+        Ok(settings) => settings,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response()
+        }
+    };
     match st.db.upsert_task(
         None,
         &body.name,
@@ -554,6 +589,10 @@ async fn create_task(
         body.timeout_secs.unwrap_or_else(default_timeout),
         &body.labels,
         body.subscription_name.as_deref(),
+        retry_cron,
+        max_retries,
+        body.notify_success.unwrap_or(true),
+        body.notify_failure.unwrap_or(true),
     ) {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(err) => (
@@ -588,6 +627,13 @@ async fn update_task(
     if let Err(response) = validate_task(&st.config, &body, body.args.as_deref().unwrap_or(&previous.args)) {
         return response;
     }
+    let (retry_cron, max_retries) = match task_retry_settings(&body, Some((&previous.retry_cron, previous.max_retries))) {
+        Ok(settings) => settings,
+        Err(err) => return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        ).into_response(),
+    };
     match st.db.upsert_task(
         Some(id),
         &body.name,
@@ -602,6 +648,10 @@ async fn update_task(
         body.timeout_secs.unwrap_or(previous.timeout_secs),
         &body.labels,
         previous.subscription_name.as_deref(),
+        retry_cron,
+        max_retries,
+        body.notify_success.unwrap_or(previous.notify_success),
+        body.notify_failure.unwrap_or(previous.notify_failure),
     ) {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(err) => (
@@ -680,8 +730,13 @@ async fn run_reserved_task(st: WebState, id: i64) -> Response {
             let _ = st
                 .db
                 .record_run(Some(db_task.id), &db_task.name, all_ok, dur_ms, &title, &body);
-            let notify_cfg = st.db.get_notify_config(&st.config.notify);
-            Notifier::new(notify_cfg).send(&title, &body).await;
+            if crate::runner::has_security_alert(&results)
+                || (all_ok && db_task.notify_success)
+                || (!all_ok && db_task.notify_failure)
+            {
+                let notify_cfg = st.db.get_notify_config(&st.config.notify);
+                Notifier::new(notify_cfg).send(&title, &body).await;
+            }
             Json(json!({
                 "ok": all_ok,
                 "duration_ms": dur_ms,
@@ -2195,6 +2250,44 @@ async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl In
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_retry_options_validate_and_preserve_existing_settings() {
+        let payload = |extra: serde_json::Value| {
+            let mut body = json!({ "name": "retry-example", "cron": "0 8 * * *" });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<TaskPayload>(body).unwrap()
+        };
+        let omitted = payload(json!({}));
+        assert_eq!(task_retry_settings(&omitted, None).unwrap(), ("", 0));
+        let previous = ("*/5 * * * *", 3);
+        assert_eq!(
+            task_retry_settings(&omitted, Some(previous)).unwrap(),
+            previous
+        );
+        let disabled = payload(json!({ "max_retries": 0, "retry_cron": "" }));
+        assert_eq!(
+            task_retry_settings(&disabled, Some(previous)).unwrap(),
+            ("", 0)
+        );
+        let seconds = payload(json!({ "max_retries": 10, "retry_cron": "  */5 * * * * *  " }));
+        assert_eq!(
+            task_retry_settings(&seconds, None).unwrap(),
+            ("*/5 * * * * *", 10)
+        );
+
+        for invalid in [
+            json!({ "max_retries": -1 }),
+            json!({ "max_retries": 11, "retry_cron": "* * * * *" }),
+            json!({ "max_retries": 1 }),
+            json!({ "max_retries": 1, "retry_cron": "61 * * * *" }),
+            json!({ "max_retries": 1, "retry_cron": "0 0 0 * * * 2026" }),
+        ] {
+            assert!(task_retry_settings(&payload(invalid), None).is_err());
+        }
+    }
 
     #[test]
     fn checks_release_versions_and_exact_online_asset() {
