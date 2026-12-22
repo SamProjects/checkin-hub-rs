@@ -1323,25 +1323,32 @@ fn subscription_plan<'a>(
             .as_deref()
             .and_then(|script| crate::domains::parse(script).ok())
             .map(|domains| sorted_domains(&domains));
-        let matches_installed = installed_domains.as_ref() == Some(&domains);
-        if matches_installed {
-            let bound = grants.get(name).is_some_and(|(source, granted)| {
-                source == &script.source && sorted_domains(granted) == domains
-            });
-            if bound {
-                if installed.as_deref() == Some(script.content.as_str()) {
-                    plan.unchanged.insert(name.clone(), path);
-                }
-                continue;
+        let is_subset_of = |prior: &[String]| {
+            domains
+                .iter()
+                .all(|domain| prior.binary_search(domain).is_ok())
+        };
+        let permitted = grants.get(name).is_some_and(|(source, granted)| {
+            let granted = sorted_domains(granted);
+            source == &script.source
+                && installed_domains.as_ref() == Some(&granted)
+                && is_subset_of(&granted)
+        });
+        if permitted {
+            if installed.as_deref() == Some(script.content.as_str()) {
+                plan.unchanged.insert(name.clone(), path);
             }
-            if legacy
-                && !all_subs
-                    .iter()
-                    .any(|other| other.id != sub.id && subscription_claims_script(other, name))
-                && !st.db.subscription_script_has_grant(name)?
-            {
-                continue;
-            }
+            continue;
+        }
+        if legacy
+            && script.source == sub.url
+            && installed_domains.as_deref().is_some_and(is_subset_of)
+            && !all_subs
+                .iter()
+                .any(|other| other.id != sub.id && subscription_claims_script(other, name))
+            && !st.db.subscription_script_has_grant(name)?
+        {
+            continue;
         }
         // Include both source URLs and the subscription ID so an in-flight
         // approval cannot be reused after changing the subscription source.
@@ -2317,7 +2324,7 @@ mod tests {
     }
 
     #[test]
-    fn only_bound_byte_identical_subscription_scripts_can_skip_writes() -> anyhow::Result<()> {
+    fn subscription_plan_checks_source_permissions_and_content() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!("checkin-sync-plan-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir)?;
         let result = (|| -> anyhow::Result<()> {
@@ -2353,6 +2360,20 @@ mod tests {
             assert_eq!(first.pending.len(), 1);
             assert!(first.unchanged.is_empty());
 
+            plugin_mgr::write_script(
+                &st.config.global.plugins_dir,
+                name,
+                "// @domains api.example.com\n",
+            )?;
+            rusqlite::Connection::open(dir.join("checkin.db"))?.execute(
+                "INSERT INTO subscription_legacy_grants(id, url) VALUES (?1, ?2)",
+                rusqlite::params![id, source],
+            )?;
+            let legacy = subscription_plan(&st, sub, &subs, &batch)?;
+            assert!(legacy.pending.is_empty());
+            assert!(legacy.unchanged.is_empty());
+            plugin_mgr::write_script(&st.config.global.plugins_dir, name, content)?;
+
             st.db.save_subscription_script_grants(
                 id,
                 source,
@@ -2367,6 +2388,43 @@ mod tests {
             let changed = subscription_plan(&st, sub, &subs, &changed_batch)?;
             assert!(changed.pending.is_empty());
             assert!(changed.unchanged.is_empty());
+
+            let allowed = "// @domains api.example.com, cdn.example.com\n";
+            plugin_mgr::write_script(&st.config.global.plugins_dir, name, allowed)?;
+            st.db.save_subscription_script_grants(
+                id,
+                source,
+                &[(
+                    name.into(),
+                    source.into(),
+                    vec!["CDN.EXAMPLE.COM".into(), "api.example.com".into()],
+                )],
+            )?;
+            let plan = |declaration: &str, script_source: &str| -> anyhow::Result<usize> {
+                let mut batch = SubscriptionScripts::default();
+                batch.add(
+                    name.into(),
+                    format!("// @domains {declaration}\n"),
+                    script_source,
+                    None,
+                )?;
+                Ok(subscription_plan(&st, sub, &subs, &batch)?.pending.len())
+            };
+            assert_eq!(plan("API.EXAMPLE.COM", source)?, 0);
+            assert_eq!(plan("none", source)?, 0);
+            assert_eq!(plan("*.example.com", source)?, 1);
+            assert_eq!(plan("cdn.example.com, new.example.com", source)?, 1);
+            assert_eq!(plan("none", "https://other.example/demo.js")?, 1);
+
+            plugin_mgr::write_script(&st.config.global.plugins_dir, name, content)?;
+            // A local edit without the matching persisted grant cannot approve a sync.
+            assert_eq!(plan("none", source)?, 1);
+            st.db.save_subscription_script_grants(
+                id,
+                source,
+                &[(name.into(), source.into(), vec![])],
+            )?;
+            assert_eq!(plan("api.example.com", source)?, 1);
             Ok(())
         })();
         std::fs::remove_dir_all(dir)?;

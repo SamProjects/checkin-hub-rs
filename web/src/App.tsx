@@ -1356,7 +1356,7 @@ export default function App() {
               每 24 小时自动同步
             </label>
             <small id="subscription-auto-sync-help">
-              默认关闭。开启后，已授权域名不变时会自动更新插件代码。域名有变化时会通知管理员，需在订阅列表手动审阅并确认。
+              默认关闭。开启后，同来源已授权插件的域名声明不变或减少时可自动更新。新增插件、变更来源或新增域名声明时会通知管理员，请在订阅列表审阅并确认。
             </small>
           </div>
           <div className="modal-foot">
