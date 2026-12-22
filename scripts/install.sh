@@ -48,7 +48,7 @@ if [ "$manual" = 1 ]; then
         cp config.example.toml config.toml
     fi
     [ -f config.toml ] && [ ! -L config.toml ] || die '配置必须是普通文件。'
-    printf '%s\n' '手动模式。请在当前发布包目录运行 ./checkin-hub-rs -c config.toml daemon --host 127.0.0.1 --port 5700。'
+    printf '%s\n' '手动模式。请在当前发布包目录运行 ./checkin-hub-rs -c config.toml daemon --host 127.0.0.1。端口由 config.toml 的 [global] port 设置。'
     exit 0
 fi
 

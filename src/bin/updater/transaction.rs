@@ -281,13 +281,13 @@ impl Installation {
         Ok(RESTART)
     }
 
-    async fn verify(&self) -> Result<u8> {
+    async fn verify(&self, port: u16) -> Result<u8> {
         let Some(journal) = self.journal()? else {
             return Ok(0);
         };
         if let Journal::Switching { next, .. } = &journal {
             version(next)?;
-            if healthy(next).await.unwrap_or(false) {
+            if healthy(next, port).await.unwrap_or(false) {
                 self.save_version(next)?;
                 self.status("success")?;
                 self.cleanup()?;
@@ -298,7 +298,7 @@ impl Installation {
     }
 }
 
-async fn healthy(expected: &str) -> Result<bool> {
+async fn healthy(expected: &str, port: u16) -> Result<bool> {
     #[derive(Deserialize)]
     struct Health {
         version: String,
@@ -309,10 +309,11 @@ async fn healthy(expected: &str) -> Result<bool> {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()?;
+    let url = format!("http://127.0.0.1:{port}/api/auth/status");
     for attempt in 0..10 {
         let response = async {
             let mut response = client
-                .get("http://127.0.0.1:5700/api/auth/status")
+                .get(&url)
                 .send()
                 .await?
                 .error_for_status()?;
@@ -341,23 +342,23 @@ async fn healthy(expected: &str) -> Result<bool> {
     Ok(false)
 }
 
-pub async fn ready(expected: &str) -> Result<()> {
+pub async fn ready(expected: &str, port: u16) -> Result<()> {
     version(expected)?;
     ensure!(
-        healthy(expected).await?,
+        healthy(expected, port).await?,
         "service did not report the expected healthy version"
     );
     Ok(())
 }
 
-pub async fn run(command: &str) -> Result<u8> {
+pub async fn run(command: &str, port: u16) -> Result<u8> {
     let installation = Installation::open(Path::new(INSTALL_ROOT))?;
     let Some(_lock) = installation.lock()? else {
         return Ok(0);
     };
     match command {
         "apply" => installation.apply().await,
-        "verify" => installation.verify().await,
+        "verify" => installation.verify(port).await,
         _ => unreachable!(),
     }
 }

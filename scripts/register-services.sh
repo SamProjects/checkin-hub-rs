@@ -198,7 +198,7 @@ SERVICE
     if [ -f "$cron" ]; then
         awk '!/# checkin-hub-rs (openwrt updater|update trigger)$/' "$cron" > "$backup/new-cron"
     fi
-    printf '%s\n' "* * * * * $trigger $updater_ids # checkin-hub-rs update trigger" >> "$backup/new-cron"
+    printf '%s\n' "* * * * * $trigger $updater_ids $service_ids # checkin-hub-rs update trigger" >> "$backup/new-cron"
     restore=yes
     if [ -f "$primary" ]; then
         "$primary" stop 8>&- 9>&-
@@ -241,7 +241,7 @@ Description=Handle queued Checkin Hub upgrades
 
 [Service]
 Type=oneshot
-ExecStart=$trigger $updater_ids
+ExecStart=$trigger $updater_ids $service_ids
 SERVICE
     cat > "$backup/new-timer" <<'TIMER'
 [Unit]
