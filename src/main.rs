@@ -3,6 +3,8 @@ mod db;
 mod domains;
 mod notify;
 mod plugin_mgr;
+#[allow(dead_code)]
+mod port;
 #[cfg(target_os = "linux")]
 mod privilege;
 mod runner;
@@ -50,14 +52,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run daemon with built-in cron scheduler and Web UI (default port 5700)
+    /// Run daemon with built-in cron scheduler and Web UI
     Daemon {
         /// Bind address for Web UI
         #[arg(long, default_value = "0.0.0.0")]
         host: String,
-        /// Port for Web UI
-        #[arg(short, long, default_value_t = 5700)]
-        port: u16,
+        /// Override global.port for the Web UI
+        #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
     },
     /// Run a specific task by name, or all enabled tasks if omitted
     Run {
@@ -169,6 +171,7 @@ async fn run(cli: Cli, command: Commands) -> Result<()> {
         }
         Commands::Daemon { host, port } => {
             let cfg = Arc::new(load_or_default_config(&cli.config)?);
+            let port = port.unwrap_or(cfg.global.port);
             let db = Database::open(&cfg.global.data_dir)?;
             db.seed_from_config(&cfg)?;
             let kv = KvStore::open(&cfg.global.data_dir)?;

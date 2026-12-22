@@ -1,3 +1,4 @@
+use crate::port::{default_port, deserialize_port};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,6 +16,8 @@ pub struct AppConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GlobalConfig {
+    #[serde(default = "default_port", deserialize_with = "deserialize_port")]
+    pub port: u16,
     #[serde(default = "default_timezone")]
     pub timezone: String,
     #[serde(default = "default_jitter_secs")]
@@ -37,6 +40,7 @@ pub struct GlobalConfig {
 impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
+            port: default_port(),
             timezone: default_timezone(),
             default_jitter_secs: default_jitter_secs(),
             plugins_dir: default_plugins_dir(),
@@ -291,7 +295,7 @@ impl AppConfig {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file: {}", path.display()))?;
         let cfg: AppConfig = toml::from_str(&content)
-            .with_context(|| format!("failed to parse TOML config: {}", path.display()))?;
+            .map_err(|_| anyhow::anyhow!("failed to parse TOML config: {}", path.display()))?;
         Ok(cfg)
     }
 }
