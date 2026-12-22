@@ -1,7 +1,7 @@
 use crate::config::{AppConfig, NotifyConfig, TaskConfig, TaskType};
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc, TimeZone};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -296,7 +296,6 @@ impl Database {
     }
 
     pub fn get_task(&self, id: i64) -> Result<Option<DbTask>> {
-        use rusqlite::OptionalExtension;
         let conn = self.conn.lock().unwrap();
         Ok(conn.query_row(
             "SELECT id, name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, last_run_at, last_status, last_duration_ms, created_at
@@ -349,6 +348,58 @@ impl Database {
             )?;
             Ok(conn.last_insert_rowid())
         }
+    }
+
+    pub fn insert_subscription_task(
+        &self,
+        name: &str,
+        enabled: bool,
+        task_type: &str,
+        plugin: Option<&str>,
+        command: Option<&str>,
+        args: &[String],
+        cron: &str,
+        jitter_secs: i64,
+        jitter_unit: &str,
+        timeout_secs: i64,
+        labels: &str,
+        subscription_name: Option<&str>,
+    ) -> Result<i64> {
+        let plugin = plugin.context("订阅任务必须指定插件")?;
+        let subscription = subscription_name.context("订阅任务必须指定来源")?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT id FROM tasks WHERE subscription_name = ?1 AND plugin = ?2 ORDER BY id LIMIT 1",
+                params![subscription, plugin],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            tx.commit()?;
+            return Ok(id);
+        }
+
+        let args_json = serde_json::to_string(args)?;
+        let labels = labels.trim();
+        let labels = if labels.is_empty() { "未分类" } else { labels };
+        let unit = match jitter_unit {
+            "m" | "h" => jitter_unit,
+            _ => "s",
+        };
+        let now = Utc::now().to_rfc3339();
+        let inserted = tx.execute(
+            "INSERT INTO tasks (name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(name) DO NOTHING",
+            params![name, enabled as i64, task_type, plugin, command, args_json, cron, jitter_secs, unit, timeout_secs, labels, subscription, now],
+        )?;
+        anyhow::ensure!(inserted == 1, "已有同名任务：{name}");
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        crate::scheduler::CHANGED.notify_one();
+        Ok(id)
     }
 
     pub fn set_task_enabled(&self, id: i64, enabled: bool) -> Result<()> {
@@ -830,4 +881,41 @@ fn map_log(r: &rusqlite::Row<'_>) -> rusqlite::Result<DbRunLog> {
         output: r.get(6)?,
         created_at: r.get(7)?,
     })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscription_sync_preserves_edits_and_rejects_other_sources() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("checkin-sub-tasks-{}", rand::random::<u64>()));
+        std::fs::create_dir(&path)?;
+        let result = (|| {
+            let db = Database::open(&path)?;
+            let sync = |name, plugin, source| {
+                db.insert_subscription_task(
+                    name, true, "js", Some(plugin), None, &[], "0 8 * * *", 180, "s", 60,
+                    source, Some(source),
+                )
+            };
+            let task = sync("original", "demo", "first")?;
+            db.upsert_task(
+                Some(task), "renamed", false, "js", Some("demo"), None, &[],
+                "5 9 * * *", 12, "m", 90, "custom", Some("first"),
+            )?;
+            let before = serde_json::to_value(db.get_task(task)?)?;
+            assert_eq!(sync("original", "demo", "first")?, task);
+            assert_eq!(serde_json::to_value(db.get_task(task)?)?, before);
+            assert!(sync("renamed", "demo", "second").is_err());
+            assert!(sync("renamed", "another", "first").is_err());
+            assert_eq!(serde_json::to_value(db.get_task(task)?)?, before);
+            let conn = db.conn.lock().unwrap();
+            assert_eq!(conn.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get::<_, i64>(0))?, 1);
+            Ok(())
+        })();
+        std::fs::remove_dir_all(path)?;
+        result
+    }
 }

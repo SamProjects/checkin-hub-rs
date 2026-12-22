@@ -601,7 +601,7 @@ async fn update_task(
         &body.jitter_unit,
         body.timeout_secs.unwrap_or(previous.timeout_secs),
         &body.labels,
-        body.subscription_name.as_deref(),
+        previous.subscription_name.as_deref(),
     ) {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(err) => (
@@ -1373,8 +1373,7 @@ async fn sync_sub(
             let title = task.title.as_deref().unwrap_or(&meta.title);
             if st
                 .db
-                .upsert_task(
-                    None,
+                .insert_subscription_task(
                     title,
                     true,
                     "js",
@@ -1398,7 +1397,7 @@ async fn sync_sub(
     }
     let result = if failures == 0 { "成功" } else { "失败" };
     let status =
-        format!("同步{result}{revision}: {installed}/{total} 个脚本，创建/更新 {tasks} 个子任务");
+        format!("同步{result}{revision}: {installed}/{total} 个脚本，已处理 {tasks} 个子任务");
     let _ = st.db.update_subscription_sync(id, &status);
     Json(json!({ "ok": failures == 0, "status": status })).into_response()
 }
