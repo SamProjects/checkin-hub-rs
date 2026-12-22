@@ -57,6 +57,31 @@ pub fn reserve(id: i64) -> Option<Reservation> {
 
 pub static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
+pub(crate) fn subscription_sync_due(last_sync_at: Option<&str>) -> bool {
+    last_sync_at
+        .and_then(|last_sync| chrono::DateTime::parse_from_rfc3339(last_sync).ok())
+        .is_none_or(|last_sync| Utc::now() - last_sync >= chrono::Duration::hours(24))
+}
+
+async fn sync_subscriptions(st: crate::web::WebState) {
+    loop {
+        match st.db.list_subscriptions() {
+            Ok(subscriptions) => {
+                for sub in subscriptions {
+                    if sub.enabled
+                        && sub.auto_sync
+                        && subscription_sync_due(sub.last_sync_at.as_deref())
+                    {
+                        crate::web::auto_sync_subscription(st.clone(), sub.id).await;
+                    }
+                }
+            }
+            Err(err) => warn!(%err, "cannot list subscriptions for automatic sync"),
+        }
+        sleep(Duration::from_secs(60)).await;
+    }
+}
+
 pub async fn run_daemon(
     config: Arc<AppConfig>,
     db: Database,
@@ -77,6 +102,7 @@ pub async fn run_daemon(
         store: store.clone(),
         config: Arc::clone(&config),
     };
+    let subscriptions_handle = tokio::spawn(sync_subscriptions(web_state.clone()));
     let server = crate::web::serve(web_state, &host, port);
 
     // Keep a single next occurrence per task. A wake-up can coalesce missed
@@ -213,6 +239,7 @@ pub async fn run_daemon(
         signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
     };
     sched_handle.abort();
+    subscriptions_handle.abort();
     result
 }
 

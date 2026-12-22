@@ -795,6 +795,8 @@ struct SubPayload {
     enabled: bool,
     #[serde(default = "default_true")]
     auto_add_cron: bool,
+    #[serde(default)]
+    auto_sync: Option<bool>,
     #[serde(default = "default_batch_size")]
     batch_size: i64,
     #[serde(default = "default_stagger_mins")]
@@ -942,6 +944,7 @@ async fn create_sub(
         body.batch_size,
         body.stagger_mins,
         &body.selected_plugins,
+        body.auto_sync,
     ) {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(err) => (
@@ -970,6 +973,7 @@ async fn update_sub(
         body.batch_size,
         body.stagger_mins,
         &body.selected_plugins,
+        body.auto_sync,
     ) {
         Ok(id) => Json(json!({ "id": id })).into_response(),
         Err(err) => (
