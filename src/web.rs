@@ -2024,6 +2024,11 @@ fn installed_update_status() -> UpdateStatus {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
+    let root_owned_file = |path: &Path, mode| {
+        fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_file() && (meta.uid(), meta.gid()) == (0, 0) && meta.mode() & 0o7777 == mode
+        })
+    };
     let probe = || -> Option<UpdateStatus> {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
@@ -2048,30 +2053,46 @@ fn installed_update_status() -> UpdateStatus {
         if !inbox.is_dir() || inbox.uid() != uid {
             return None;
         }
-        let (status_path, status_uid, status_mode) = if exe == panel_bin {
+        let (status_path, status_uid, status_gid, status_mode) = if exe == panel_bin {
             let bin = fs::symlink_metadata(&bin_dir).ok()?;
-            let panel = fs::symlink_metadata(&panel_bin).ok()?;
-            let updater = fs::symlink_metadata(root.join("checkin-updater")).ok()?;
-            let (upgrade_uid, upgrade_gid) = (bin.uid(), bin.gid());
-            if gid == 0
-                || upgrade_uid == 0
-                || upgrade_gid == 0
-                || upgrade_uid == uid
-                || upgrade_gid == gid
-                || !bin.is_dir()
-                || bin.mode() & 0o7777 != 0o755
-                || !panel.is_file()
-                || panel.uid() != upgrade_uid
-                || panel.mode() & 0o7777 != 0o755
-                || !updater.is_file()
-                || updater.uid() != 0
-                || updater.mode() & 0o7777 != 0o755
-                || inbox.gid() != upgrade_gid
-                || inbox.mode() & 0o7777 != 0o770
-            {
+            let (owner_uid, owner_gid) = (bin.uid(), bin.gid());
+            if !bin.is_dir() || bin.mode() & 0o7777 != 0o755 || gid == 0 {
                 return None;
             }
-            (bin_dir.join("status"), upgrade_uid, Some(0o644))
+            if (owner_uid, owner_gid) == (0, 0) {
+                if !root_owned_file(&panel_bin, 0o755)
+                    || !root_owned_file(&bin_dir.join("version"), 0o644)
+                    || !root_owned_file(&root.join("update-trigger.sh"), 0o755)
+                    || inbox.gid() != gid
+                    || inbox.mode() & 0o7777 != 0o700
+                {
+                    return None;
+                }
+            } else {
+                let panel = fs::symlink_metadata(&panel_bin).ok()?;
+                let updater = fs::symlink_metadata(root.join("checkin-updater")).ok()?;
+                if owner_uid == 0
+                    || owner_gid == 0
+                    || owner_uid == uid
+                    || owner_gid == gid
+                    || !panel.is_file()
+                    || panel.uid() != owner_uid
+                    || panel.mode() & 0o7777 != 0o755
+                    || !updater.is_file()
+                    || updater.uid() != 0
+                    || updater.mode() & 0o7777 != 0o755
+                    || inbox.gid() != owner_gid
+                    || inbox.mode() & 0o7777 != 0o770
+                {
+                    return None;
+                }
+            }
+            (
+                bin_dir.join("status"),
+                owner_uid,
+                (owner_uid == 0).then_some(owner_gid),
+                Some(0o644),
+            )
         } else {
             if inbox.mode() & 0o7777 != 0o700 {
                 return None;
@@ -2086,7 +2107,7 @@ fn installed_update_status() -> UpdateStatus {
                     return None;
                 }
             }
-            (upgrade_dir.join("status"), 0, None)
+            (upgrade_dir.join("status"), 0, None, None)
         };
 
         if !fs::symlink_metadata(&status_path).ok()?.is_file() {
@@ -2100,6 +2121,7 @@ fn installed_update_status() -> UpdateStatus {
         let meta = status_file.metadata().ok()?;
         if !meta.is_file()
             || meta.uid() != status_uid
+            || status_gid.is_some_and(|gid| meta.gid() != gid)
             || !status_mode.map_or(meta.mode() & 0o022 == 0, |mode| {
                 meta.mode() & 0o7777 == mode
             })
