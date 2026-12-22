@@ -189,6 +189,41 @@ def check_single_subscription(api, origin, responses, plugins):
     return subscription
 
 
+def check_domain_reductions(api, subscription, responses, plugins):
+    sync = f"subscriptions/{subscription}/sync"
+    dest = plugins / "single.js"
+    both = script("first.example, second.example", "two approved domains")
+    responses["/other.js"] = both
+    approval = review(
+        api(sync, method="POST"), {"single.js": ["first.example", "second.example"]}
+    )
+    assert api(sync, {"approvals": list(approval.values())})["ok"] is True
+    assert dest.read_text() == both
+
+    for domains, summary in (
+        ("first.example", "removed second domain"),
+        ("none", "removed last domain"),
+    ):
+        source = script(domains, summary)
+        responses["/other.js"] = source
+        assert api(sync, method="POST")["ok"] is True
+        assert dest.read_text() == source
+
+    # Removing permissions shrinks the stored approval. Even a formerly approved
+    # script needs fresh approval to add those domains back.
+    responses["/other.js"] = both
+    pending = review(
+        api(sync, method="POST"), {"single.js": ["first.example", "second.example"]}
+    )
+    assert "@domains none" in dest.read_text()
+    assert api(sync, {"approvals": list(pending.values())})["ok"] is True
+    assert dest.read_text() == both
+
+    responses["/other.js"] = script("first.example, third.example", "domain replacement")
+    review(api(sync, method="POST"), {"single.js": ["first.example", "third.example"]})
+    assert dest.read_text() == both
+
+
 def check_manifest_subscription(api, origin, responses, plugins):
     sources = {
         "first.js": script("first.example", "first"),
@@ -305,6 +340,25 @@ def enable_automatic_sync(api, subscription, origin):
     api("notify", {"bark": {"enabled": True, "url": origin + "/notification"}}, method="PUT")
 
 
+EXPIRED_SYNC = "2000-01-01T00:00:00+00:00"
+
+
+def expire_sync(config, subscription):
+    with sqlite3.connect(config.parent / "checkin.db") as database:
+        database.execute(
+            "UPDATE subscriptions SET last_sync_at=? WHERE id=?",
+            (EXPIRED_SYNC, subscription),
+        )
+
+
+def bark_notifications(requests):
+    return [
+        item[1]
+        for item in requests
+        if isinstance(item, tuple) and item[0] == "/notification"
+    ]
+
+
 def main(binary):
     with tempfile.TemporaryDirectory() as directory, fixture_server() as fixture:
         origin, responses, requests = fixture
@@ -339,34 +393,42 @@ export async function run(ctx) {{
         )
         with daemon(binary, config, user) as api:
             single = check_single_subscription(api, origin, responses, plugins)
+            check_domain_reductions(api, single, responses, plugins)
             manifest = check_manifest_subscription(api, origin, responses, plugins)
             check_script_edit(api, plugins)
             check_runtime(api, requests)
         with daemon(binary, config, user) as api:
             assert api(f"subscriptions/{manifest}/sync", method="POST")["ok"] is True
             enable_automatic_sync(api, single, origin)
-            old = (plugins / "single.js").read_bytes()
-        with sqlite3.connect(config.parent / "checkin.db") as database:
-            database.execute(
-                "UPDATE subscriptions SET last_sync_at=? WHERE id=?",
-                ("2000-01-01T00:00:00+00:00", single),
-            )
+        expire_sync(config, single)
+        reduced = script("none", "automatic permission reduction")
+        responses["/other.js"] = reduced
+        dest = plugins / "single.js"
+        with daemon(binary, config, user) as api:
+            for _ in range(100):
+                row = next(row for row in api("subscriptions") if row["id"] == single)
+                if row["last_sync_at"] != EXPIRED_SYNC and dest.read_text() == reduced:
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError((row, requests))
+            assert row["auto_sync"] is True
+            assert not (row.get("last_status") or "").startswith("待授权"), row
+            assert not bark_notifications(requests), requests
+
+        expire_sync(config, single)
         responses["/other.js"] = script("changed.example", "requires consent")
         with daemon(binary, config, user) as api:
             for _ in range(100):
                 row = next(row for row in api("subscriptions") if row["id"] == single)
-                notifications = [
-                    item[1]
-                    for item in requests
-                    if isinstance(item, tuple) and item[0] == "/notification"
-                ]
+                notifications = bark_notifications(requests)
                 if (row.get("last_status") or "").startswith("待授权") and notifications:
                     break
                 time.sleep(0.1)
             else:
                 raise AssertionError((row, requests))
             assert row["auto_sync"] is True
-            assert (plugins / "single.js").read_bytes() == old
+            assert dest.read_text() == reduced
             assert any("待授权" in json.dumps(msg, ensure_ascii=False) for msg in notifications)
 
     print("通过：订阅权限、自动同步待授权通知、任务设置保留、脚本编辑和运行时拦截")
