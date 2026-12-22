@@ -7,17 +7,22 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Seek, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    process::Stdio,
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
 
 const RELEASES: &str = "https://api.github.com/repos/SamProjects/checkin-hub-rs/releases/latest";
 const DOWNLOADS: &str = "https://github.com/SamProjects/checkin-hub-rs/releases/download";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 128 * 1024 * 1024;
+const MAX_VERSION: usize = 3 * 20 + 2;
+const MAX_SIGNATURE: usize = 4096;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub fn public_key() -> Result<String> {
     let text = option_env!("CHECKIN_RELEASE_PUBLIC_KEY").context("No embedded release key")?;
@@ -172,6 +177,7 @@ impl TempFile {
 
     fn create(&self, mode: u32) -> Result<File> {
         Ok(OpenOptions::new()
+            .read(true)
             .write(true)
             .create_new(true)
             .mode(mode)
@@ -185,22 +191,32 @@ impl Drop for TempFile {
     }
 }
 
-async fn archive_digest(mut response: Response, file: File) -> Result<String> {
-    let mut file = tokio::fs::File::from_std(file);
+async fn receive_archive(
+    input: &mut (impl AsyncRead + Unpin),
+    archive: File,
+) -> Result<(File, String)> {
+    let mut file = tokio::fs::File::from_std(archive);
     let mut bytes = 0;
     let mut sha = Sha256::new();
-    while let Some(chunk) = response.chunk().await? {
-        bytes += chunk.len() as u64;
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        let length = input.read(&mut buffer).await?;
+        if length == 0 {
+            break;
+        }
+        bytes += length as u64;
         ensure!(
             bytes <= MAX_ARCHIVE,
             "Release archive exceeds its size limit"
         );
-        sha.update(&chunk);
-        file.write_all(&chunk).await?;
+        sha.update(&buffer[..length]);
+        file.write_all(&buffer[..length]).await?;
     }
     file.flush().await?;
     ensure!(bytes != 0, "Empty release archive");
-    Ok(hex::encode(sha.finalize()))
+    let mut file = file.into_std().await;
+    file.rewind()?;
+    Ok((file, hex::encode(sha.finalize())))
 }
 
 fn extract_program(archive: impl Read, mut program: impl io::Write) -> Result<()> {
@@ -239,11 +255,115 @@ fn extract_program(archive: impl Read, mut program: impl io::Write) -> Result<()
     Ok(())
 }
 
+fn asset_name() -> Result<String> {
+    let target = match std::env::consts::ARCH {
+        "x86_64" => "x86_64-unknown-linux-musl",
+        "aarch64" => "aarch64-unknown-linux-musl",
+        "arm" => "armv7-unknown-linux-musleabihf",
+        _ => anyhow::bail!("Unsupported release architecture"),
+    };
+    Ok(format!("checkin-hub-rs-{target}.tar.gz"))
+}
+
+fn newer_patch(current: [u64; 3], next: &str) -> Result<bool> {
+    let next = version(next).context("Invalid release version")?;
+    Ok(next[..2] == current[..2] && next[2] > current[2])
+}
+
+// The first byte is 0 for no update, or 1 followed by the version length (u8)
+// and signature length (big-endian u16). The version and signature follow,
+// then the compressed archive extends to EOF.
+async fn read_header(
+    input: &mut (impl AsyncRead + Unpin),
+    current: [u64; 3],
+) -> Result<Option<(String, String)>> {
+    match input.read_u8().await? {
+        0 => {
+            let mut extra = [0];
+            ensure!(
+                input.read(&mut extra).await? == 0,
+                "Unexpected fetch output"
+            );
+            return Ok(None);
+        }
+        1 => (),
+        _ => anyhow::bail!("Invalid fetch status"),
+    }
+
+    let version_len = usize::from(input.read_u8().await?);
+    let signature_len = usize::from(input.read_u16().await?);
+    ensure!(
+        (1..=MAX_VERSION).contains(&version_len) && (1..=MAX_SIGNATURE).contains(&signature_len),
+        "Invalid fetch header lengths"
+    );
+    let mut bytes = vec![0; version_len];
+    input.read_exact(&mut bytes).await?;
+    let next = String::from_utf8(bytes)?;
+    ensure!(newer_patch(current, &next)?, "Unexpected release version");
+
+    let mut signature = vec![0; signature_len];
+    input.read_exact(&mut signature).await?;
+    Ok(Some((next, String::from_utf8(signature)?)))
+}
+
 /// The caller must serialize fetches and own the protected destination directory.
-pub async fn fetch(current: &str, destination: &Path) -> Result<Option<String>> {
-    let current = version(current).context("Invalid installed version")?;
-    let archive = TempFile::prepare(destination, ".download")?;
+pub async fn fetch(current: &str, destination: &Path, service_ids: &str) -> Result<Option<String>> {
+    let installed = version(current).context("Invalid installed version")?;
+    let mut child = Command::from(super::service_command(service_ids)?)
+        .args(["maintenance", "fetch", service_ids, current])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .context("Start unprivileged release fetch")?;
+    let mut input = child.stdout.take().context("Missing fetch pipe")?;
+    let received = tokio::time::timeout(FETCH_TIMEOUT, async {
+        let received = match read_header(&mut input, installed).await? {
+            Some((next, signature)) => {
+                let archive = TempFile::prepare(destination, ".download")?;
+                let (file, digest) = receive_archive(&mut input, archive.create(0o600)?).await?;
+                Some((next, signature, archive, file, digest))
+            }
+            None => None,
+        };
+        ensure!(
+            child.wait().await?.success(),
+            "Release fetch process failed"
+        );
+        Ok::<_, anyhow::Error>(received)
+    })
+    .await;
+    let received = match received {
+        Ok(Ok(received)) => received,
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            return Err(err.context("Read unprivileged release fetch"));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            anyhow::bail!("Release fetch timed out");
+        }
+    };
+    let Some((next, signature, _archive, file, digest)) = received else {
+        return Ok(None);
+    };
+
+    let name = asset_name()?;
+    let manifest = format!("checkin-hub-rs v{next} {name} {digest}\n");
+    verify_manifest(&public_key()?, &signature, manifest.as_bytes())?;
+
     let program = TempFile::prepare(destination, ".extract")?;
+    let output = program.create(0o600)?;
+    extract_program(file, &output)?;
+    output.set_permissions(fs::Permissions::from_mode(0o755))?;
+    output.sync_all()?;
+    fs::rename(&program.0, destination)?;
+    Ok(Some(next))
+}
+
+pub async fn stream(current: &str) -> Result<()> {
+    let current = version(current).context("Invalid installed version")?;
     let client = client()?;
     let release: Release = serde_json::from_slice(
         &limited_bytes(response(&client, RELEASES, 20).await?, 1024 * 1024).await?,
@@ -256,17 +376,14 @@ pub async fn fetch(current: &str, destination: &Path) -> Result<Option<String>> 
         .tag_name
         .strip_prefix('v')
         .context("Invalid release tag")?;
-    let next_version = version(next).context("Invalid release version")?;
-    if next_version[..2] != current[..2] || next_version[2] <= current[2] {
-        return Ok(None);
+    let mut output = io::stdout().lock();
+    if !newer_patch(current, next)? {
+        output.write_all(&[0])?;
+        output.flush()?;
+        return Ok(());
     }
-    let target = match std::env::consts::ARCH {
-        "x86_64" => "x86_64-unknown-linux-musl",
-        "aarch64" => "aarch64-unknown-linux-musl",
-        "arm" => "armv7-unknown-linux-musleabihf",
-        _ => anyhow::bail!("Unsupported release architecture"),
-    };
-    let name = format!("checkin-hub-rs-{target}.tar.gz");
+
+    let name = asset_name()?;
     let digest = release
         .asset(&name)?
         .digest
@@ -282,30 +399,36 @@ pub async fn fetch(current: &str, destination: &Path) -> Result<Option<String>> 
     );
     let signature_name = format!("{name}.sig");
     release.asset(&signature_name)?;
-    let key = public_key()?;
+    let base = format!("{DOWNLOADS}/{}", release.tag_name);
     let signature = limited_bytes(
-        response(
-            &client,
-            &format!("{DOWNLOADS}/{}/{signature_name}", release.tag_name),
-            30,
-        )
-        .await?,
-        4096,
+        response(&client, &format!("{base}/{signature_name}"), 30).await?,
+        MAX_SIGNATURE,
     )
     .await?;
-    let manifest = format!("checkin-hub-rs {} {name} {digest}\n", release.tag_name);
-    verify_manifest(&key, std::str::from_utf8(&signature)?, manifest.as_bytes())?;
+    let manifest = format!("checkin-hub-rs v{next} {name} {digest}\n");
+    verify_manifest(
+        &public_key()?,
+        std::str::from_utf8(&signature)?,
+        manifest.as_bytes(),
+    )?;
 
-    let url = format!("{DOWNLOADS}/{}/{name}", release.tag_name);
-    let actual =
-        archive_digest(response(&client, &url, 120).await?, archive.create(0o600)?).await?;
-    ensure!(actual == digest, "Release archive digest mismatch");
-    let output = program.create(0o600)?;
-    extract_program(File::open(&archive.0)?, &output)?;
-    output.set_permissions(fs::Permissions::from_mode(0o755))?;
-    output.sync_all()?;
-    fs::rename(&program.0, destination)?;
-    Ok(Some(next.to_owned()))
+    let mut archive = response(&client, &format!("{base}/{name}"), 120).await?;
+    output.write_all(&[1, next.len() as u8])?;
+    output.write_all(&(signature.len() as u16).to_be_bytes())?;
+    output.write_all(next.as_bytes())?;
+    output.write_all(&signature)?;
+    let mut bytes = 0;
+    while let Some(chunk) = archive.chunk().await? {
+        bytes += chunk.len() as u64;
+        ensure!(
+            bytes <= MAX_ARCHIVE,
+            "Release archive exceeds its size limit"
+        );
+        output.write_all(&chunk)?;
+    }
+    ensure!(bytes != 0, "Empty release archive");
+    output.flush()?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -327,6 +450,44 @@ mod tests {
             manifest.replace("v0.3.10", "v0.3.11").as_bytes()
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn accepts_only_canonical_newer_patch_headers() {
+        let installed = [0, 3, 6];
+        let mut correct = b"\x01\x06\x00\x030.3.10sigarchive".as_slice();
+        assert_eq!(
+            read_header(&mut correct, installed).await.unwrap(),
+            Some(("0.3.10".to_owned(), "sig".to_owned()))
+        );
+        assert_eq!(correct, b"archive");
+
+        for next in ["0.3.6", "0.3.5", "0.3.07", "0.4.0", "1.3.7"] {
+            let framed = [&[1, next.len() as u8, 0, 1], next.as_bytes(), b"s"].concat();
+            assert!(read_header(&mut framed.as_slice(), installed)
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_or_trailing_header_data() {
+        assert_eq!(
+            read_header(&mut b"\x00".as_slice(), [0, 3, 6])
+                .await
+                .unwrap(),
+            None
+        );
+        for mut invalid in [
+            b"".as_slice(),
+            b"\x00x",
+            b"\x02",
+            b"\x01\x3f\x00\x01",
+            b"\x01\x05\x10\x01",
+            b"\x01\x05\x00\x01",
+        ] {
+            assert!(read_header(&mut invalid, [0, 3, 6]).await.is_err());
+        }
     }
 
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
