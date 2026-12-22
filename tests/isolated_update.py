@@ -15,6 +15,7 @@ import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -49,6 +50,16 @@ def directory(path, mode, identity):
 
 
 class IsolatedUpdateTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixture = TemporaryDirectory(prefix="checkin-update-")
+        cls.addClassCleanup(fixture.cleanup)
+        path = Path(fixture.name)
+        path.chmod(0o755)
+        cls.binary = path / "checkin-hub-rs"
+        shutil.copyfile(APP_BINARY, cls.binary)
+        cls.binary.chmod(0o755)
+
     def setUp(self):
         directory(ROOT, 0o755, (0, 0))
         self.addCleanup(shutil.rmtree, ROOT)
@@ -71,7 +82,7 @@ class IsolatedUpdateTest(unittest.TestCase):
 
     def maintenance(self, action, *args, identity=SERVICE, **kwargs):
         return subprocess.run(
-            [APP_BINARY, "maintenance", action, ids(identity), *args],
+            [self.binary, "maintenance", action, ids(identity), *args],
             capture_output=True,
             text=True,
             timeout=40,
