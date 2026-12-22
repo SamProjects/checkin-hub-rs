@@ -22,6 +22,15 @@ pub struct DbTask {
     pub timeout_secs: i64,
     pub labels: String,
     pub subscription_name: Option<String>,
+    pub retry_cron: String,
+    pub max_retries: i64,
+    pub retry_count: i64,
+    pub retry_at: Option<String>,
+    pub retry_until: Option<String>,
+    #[serde(skip)]
+    pub retry_revision: i64,
+    pub notify_success: bool,
+    pub notify_failure: bool,
     pub last_run_at: Option<String>,
     #[serde(default)]
     pub next_run_at: Option<String>,
@@ -215,6 +224,26 @@ impl Database {
         // Safe idempotent migrations for existing databases
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN jitter_unit TEXT NOT NULL DEFAULT 's'", []);
         let _ = conn.execute("ALTER TABLE tasks ADD COLUMN subscription_name TEXT", []);
+
+        for (column, definition) in [
+            ("retry_cron", "TEXT NOT NULL DEFAULT ''"),
+            ("max_retries", "INTEGER NOT NULL DEFAULT 0"),
+            ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("retry_at", "TEXT"),
+            ("retry_until", "TEXT"),
+            ("retry_revision", "INTEGER NOT NULL DEFAULT 0"),
+            ("notify_success", "INTEGER NOT NULL DEFAULT 1"),
+            ("notify_failure", "INTEGER NOT NULL DEFAULT 1"),
+        ] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name=?1)",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                conn.execute(&format!("ALTER TABLE tasks ADD COLUMN {column} {definition}"), [])?;
+            }
+        }
         let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN auto_sync INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN auto_add_cron INTEGER NOT NULL DEFAULT 1", []);
         let _ = conn.execute("ALTER TABLE subscriptions ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 2", []);
@@ -253,6 +282,10 @@ impl Database {
                     t.timeout_secs.unwrap_or(cfg.global.timeout_secs) as i64,
                     "未分类",
                     None,
+                    "",
+                    0,
+                    true,
+                    true,
                 )?;
             }
         }
@@ -266,7 +299,7 @@ impl Database {
     pub fn list_tasks(&self) -> Result<Vec<DbTask>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, last_run_at, last_status, last_duration_ms, created_at
+            "SELECT id, name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, last_run_at, last_status, last_duration_ms, created_at, retry_cron, max_retries, retry_count, retry_at, retry_until, retry_revision, notify_success, notify_failure
              FROM tasks ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], Self::map_task)?;
@@ -296,13 +329,21 @@ impl Database {
             last_status: r.get(14)?,
             last_duration_ms: r.get(15)?,
             created_at: r.get(16)?,
+            retry_cron: r.get(17)?,
+            max_retries: r.get(18)?,
+            retry_count: r.get(19)?,
+            retry_at: r.get(20)?,
+            retry_until: r.get(21)?,
+            retry_revision: r.get(22)?,
+            notify_success: r.get(23)?,
+            notify_failure: r.get(24)?,
         })
     }
 
     pub fn get_task(&self, id: i64) -> Result<Option<DbTask>> {
         let conn = self.conn.lock().unwrap();
         Ok(conn.query_row(
-            "SELECT id, name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, last_run_at, last_status, last_duration_ms, created_at
+            "SELECT id, name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, last_run_at, last_status, last_duration_ms, created_at, retry_cron, max_retries, retry_count, retry_at, retry_until, retry_revision, notify_success, notify_failure
              FROM tasks WHERE id = ?1", [id], Self::map_task
         ).optional()?)
     }
@@ -323,6 +364,10 @@ impl Database {
         timeout_secs: i64,
         labels: &str,
         subscription_name: Option<&str>,
+        retry_cron: &str,
+        max_retries: i64,
+        notify_success: bool,
+        notify_failure: bool,
     ) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
         let args_json = serde_json::to_string(args)?;
@@ -338,17 +383,17 @@ impl Database {
         };
         if let Some(id) = id {
             conn.execute(
-                "UPDATE tasks SET name=?1, enabled=?2, task_type=?3, plugin=?4, command=?5, args_json=?6, cron=?7, jitter_secs=?8, jitter_unit=?9, timeout_secs=?10, labels=?11, subscription_name=?12 WHERE id=?13",
-                params![name, enabled as i64, task_type, plugin, command, args_json, cron, jitter_secs, unit, timeout_secs, labels, subscription_name, id],
+                "UPDATE tasks SET name=?1, enabled=?2, task_type=?3, plugin=?4, command=?5, args_json=?6, cron=?7, jitter_secs=?8, jitter_unit=?9, timeout_secs=?10, labels=?11, subscription_name=?12, retry_cron=?13, max_retries=?14, notify_success=?15, notify_failure=?16, retry_count=0, retry_at=NULL, retry_until=NULL, retry_revision=retry_revision+1 WHERE id=?17",
+                params![name, enabled as i64, task_type, plugin, command, args_json, cron, jitter_secs, unit, timeout_secs, labels, subscription_name, retry_cron, max_retries, notify_success, notify_failure, id],
             )?;
             Ok(id)
         } else {
             let now = Utc::now().to_rfc3339();
             conn.execute(
-                "INSERT INTO tasks (name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                 ON CONFLICT(name) DO UPDATE SET plugin=excluded.plugin, cron=excluded.cron, jitter_secs=excluded.jitter_secs, jitter_unit=excluded.jitter_unit, subscription_name=excluded.subscription_name",
-                params![name, enabled as i64, task_type, plugin, command, args_json, cron, jitter_secs, unit, timeout_secs, labels, subscription_name, now],
+                "INSERT INTO tasks (name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, created_at, retry_cron, max_retries, notify_success, notify_failure)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 ON CONFLICT(name) DO UPDATE SET plugin=excluded.plugin, cron=excluded.cron, jitter_secs=excluded.jitter_secs, jitter_unit=excluded.jitter_unit, subscription_name=excluded.subscription_name, retry_revision=retry_revision+1, retry_count=0, retry_at=NULL, retry_until=NULL",
+                params![name, enabled as i64, task_type, plugin, command, args_json, cron, jitter_secs, unit, timeout_secs, labels, subscription_name, now, retry_cron, max_retries, notify_success, notify_failure],
             )?;
             Ok(conn.last_insert_rowid())
         }
@@ -406,10 +451,62 @@ impl Database {
         Ok(id)
     }
 
+    pub fn start_retry_cycle(
+        &self,
+        id: i64,
+        revision: i64,
+        until: Option<&str>,
+    ) -> Result<Option<i64>> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE tasks SET retry_count=0, retry_at=NULL, retry_until=?3,
+                 retry_revision=retry_revision+1
+             WHERE id=?1 AND enabled=1 AND retry_revision=?2",
+            params![id, revision, until],
+        )?;
+        Ok((updated == 1).then(|| revision + 1))
+    }
+
+    pub fn set_retry_at(&self, id: i64, revision: i64, at: Option<&str>) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE tasks SET retry_at=?3, retry_revision=retry_revision+1
+             WHERE id=?1 AND enabled=1 AND retry_revision=?2
+             AND (?3 IS NULL OR (retry_count < max_retries
+                  AND julianday(?3) < julianday(retry_until)))",
+            params![id, revision, at],
+        )?;
+        Ok(updated == 1)
+    }
+
+    pub fn claim_retry(
+        &self,
+        id: i64,
+        revision: i64,
+        expected_at: &str,
+        now: &str,
+        next_at: Option<&str>,
+    ) -> Result<Option<i64>> {
+        let conn = self.conn.lock().unwrap();
+        let updated = conn.execute(
+            "UPDATE tasks SET retry_count=retry_count+1, retry_revision=retry_revision+1,
+                 retry_at=CASE WHEN retry_count+1 < max_retries
+                     AND julianday(?5) > julianday(?4)
+                     AND julianday(?5) < julianday(retry_until)
+                     THEN ?5 END
+             WHERE id=?1 AND enabled=1 AND retry_revision=?2 AND retry_at=?3
+               AND retry_count < max_retries
+               AND julianday(?3) <= julianday(?4)
+               AND julianday(?4) < julianday(retry_until)",
+            params![id, revision, expected_at, now, next_at],
+        )?;
+        Ok((updated == 1).then(|| revision + 1))
+    }
+
     pub fn set_task_enabled(&self, id: i64, enabled: bool) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE tasks SET enabled = ?1 WHERE id = ?2",
+            "UPDATE tasks SET enabled = ?1, retry_count=0, retry_at=NULL, retry_until=NULL, retry_revision=retry_revision+1 WHERE id = ?2",
             params![enabled as i64, id],
         )?;
         crate::scheduler::CHANGED.notify_one();
@@ -453,14 +550,17 @@ impl Database {
         let status = if ok { "ok" } else { "fail" };
         if let Some(tid) = task_id {
             conn.execute(
-                "UPDATE tasks SET last_run_at=?1, last_status=?2, last_duration_ms=?3 WHERE id=?4",
-                params![now, status, duration_ms, tid],
+                "UPDATE tasks SET last_run_at=?1, last_status=?2, last_duration_ms=?3, retry_count=CASE WHEN ?5 THEN 0 ELSE retry_count END, retry_at=CASE WHEN ?5 THEN NULL ELSE retry_at END, retry_until=CASE WHEN ?5 THEN NULL ELSE retry_until END, retry_revision=retry_revision+?5 WHERE id=?4",
+                params![now, status, duration_ms, tid, ok as i64],
             )?;
         } else {
             conn.execute(
-                "UPDATE tasks SET last_run_at=?1, last_status=?2, last_duration_ms=?3 WHERE name=?4",
-                params![now, status, duration_ms, task_name],
+                "UPDATE tasks SET last_run_at=?1, last_status=?2, last_duration_ms=?3, retry_count=CASE WHEN ?5 THEN 0 ELSE retry_count END, retry_at=CASE WHEN ?5 THEN NULL ELSE retry_at END, retry_until=CASE WHEN ?5 THEN NULL ELSE retry_until END, retry_revision=retry_revision+?5 WHERE name=?4",
+                params![now, status, duration_ms, task_name, ok as i64],
             )?;
+        }
+        if ok {
+            crate::scheduler::CHANGED.notify_one();
         }
         Ok(())
     }
@@ -1171,7 +1271,7 @@ mod tests {
             let task = sync("original", "demo", "first")?;
             db.upsert_task(
                 Some(task), "renamed", false, "js", Some("demo"), None, &[],
-                "5 9 * * *", 12, "m", 90, "custom", Some("first"),
+                "5 9 * * *", 12, "m", 90, "custom", Some("first"), "*/5 * * * *", 2, false, true,
             )?;
             let before = serde_json::to_value(db.get_task(task)?)?;
             assert_eq!(sync("original", "demo", "first")?, task);
@@ -1186,4 +1286,43 @@ mod tests {
         std::fs::remove_dir_all(path)?;
         result
     }
+
+    #[test]
+    fn retry_state_claims_only_current_due_attempts() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("checkin-retry-tasks-{}", rand::random::<u64>()));
+        std::fs::create_dir(&path)?;
+        let result = (|| {
+            let db = Database::open(&path)?;
+            let id = db.upsert_task(
+                None, "task", true, "js", Some("demo"), None, &[], "0 8 * * *", 0, "s",
+                60, "", None, "*/5 * * * *", 2, false, true,
+            )?;
+            let task = db.get_task(id)?.unwrap();
+            assert!(!task.notify_success && task.notify_failure);
+            let first = "2026-01-01T01:05:00+00:00";
+            let second = "2026-01-01T01:10:00+00:00";
+            let deadline = "2026-01-01T02:00:00+00:00";
+            let revision = db.start_retry_cycle(id, task.retry_revision, Some(deadline))?.unwrap();
+            assert!(!db.set_retry_at(id, revision, Some(deadline))?);
+            assert!(db.set_retry_at(id, revision, Some(first))?);
+            let revision = revision + 1;
+            assert_eq!(db.claim_retry(id, revision, first, "2026-01-01T01:04:00Z", Some(second))?, None);
+            let claimed = db.claim_retry(id, revision, first, first, Some(second))?.unwrap();
+            assert_eq!(db.claim_retry(id, revision, first, first, None)?, None);
+            let task = db.get_task(id)?.unwrap();
+            assert_eq!(task.retry_count, 1);
+            assert_eq!(task.retry_at.as_deref(), Some(second));
+            db.record_run(Some(id), "task", true, 0, "", "")?;
+            let cleared = db.get_task(id)?.unwrap();
+            assert_eq!(cleared.retry_count, 0);
+            assert!(cleared.retry_at.is_none() && cleared.retry_until.is_none());
+            assert!(!db.set_retry_at(id, claimed, Some(second))?);
+            db.set_task_enabled(id, false)?;
+            assert_eq!(db.start_retry_cycle(id, cleared.retry_revision + 1, Some(deadline))?, None);
+            Ok(())
+        })();
+        std::fs::remove_dir_all(path)?;
+        result
+    }
+
 }
