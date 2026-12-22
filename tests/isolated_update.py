@@ -1,10 +1,9 @@
-"""Run against built Linux binaries in a disposable, network-disabled container.
+"""Run against the built Linux binary in a disposable, network-disabled container.
 
-From the repository root, after building both Linux binaries:
+From the repository root, after building the Linux binary:
 
 docker run --rm --network none -v "$PWD:/fixtures:ro" python:3.12-slim \
-    python /fixtures/tests/isolated_update.py /fixtures/target/debug/checkin-hub-rs \
-    /fixtures/target/debug/checkin-updater
+    python /fixtures/tests/isolated_update.py /fixtures/target/debug/checkin-hub-rs
 """
 
 import json
@@ -26,7 +25,8 @@ WORK = BIN / ".work"
 PROGRAM = BIN / "checkin-hub-rs"
 INBOX = ROOT / ".upgrade/inbox"
 SERVICE = (12001, 12001)
-UPDATER = (12002, 12002)
+OTHER = (12002, 12002)
+SYSTEM = (0, 0)
 DEFAULT_PORT = 5700
 CUSTOM_PORT = 15700
 OLD = b"#!/bin/sh\nexit 67\n"
@@ -52,15 +52,15 @@ class IsolatedUpdateTest(unittest.TestCase):
     def setUp(self):
         directory(ROOT, 0o755, (0, 0))
         self.addCleanup(shutil.rmtree, ROOT)
-        directory(BIN, 0o755, UPDATER)
-        directory(WORK, 0o700, UPDATER)
+        directory(BIN, 0o755, SYSTEM)
+        directory(WORK, 0o700, SYSTEM)
         directory(ROOT / ".upgrade", 0o755, (0, 0))
-        directory(INBOX, 0o770, (SERVICE[0], UPDATER[1]))
+        directory(INBOX, 0o700, SERVICE)
         directory(ROOT / "data", 0o700, SERVICE)
         directory(ROOT / "plugins", 0o700, SERVICE)
-        put(PROGRAM, OLD, 0o755, UPDATER)
-        put(BIN / "version", b"0.0.0\n", 0o644, UPDATER)
-        put(BIN / "status", b"idle\n", 0o644, UPDATER)
+        put(PROGRAM, OLD, 0o755, SYSTEM)
+        put(BIN / "version", b"0.0.0\n", 0o644, SYSTEM)
+        put(BIN / "status", b"idle\n", 0o644, SYSTEM)
         self.write_config()
 
     def write_config(self, port=None):
@@ -69,12 +69,13 @@ class IsolatedUpdateTest(unittest.TestCase):
             content += f"port = {port}\n"
         put(ROOT / "config.toml", content.encode(), 0o640, (0, SERVICE[1]))
 
-    def updater(self, action, identity=UPDATER, *args):
+    def maintenance(self, action, *args, identity=SERVICE, **kwargs):
         return subprocess.run(
-            [UPDATER_BINARY, action, ids(identity), *args],
+            [APP_BINARY, "maintenance", action, ids(identity), *args],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=40,
+            **kwargs,
         )
 
     def switched(self, next_version):
@@ -82,24 +83,40 @@ class IsolatedUpdateTest(unittest.TestCase):
         # and health verification. The old executable remains linked in the journal.
         os.link(PROGRAM, WORK / "backup")
         state = {"Switching": {"current": "0.0.0", "next": next_version}}
-        put(WORK / "transaction", json.dumps(state).encode(), 0o600, UPDATER)
+        put(WORK / "transaction", json.dumps(state).encode(), 0o600, SYSTEM)
         candidate = WORK / "program"
-        put(candidate, APP_BINARY.read_bytes(), 0o755, UPDATER)
+        put(candidate, APP_BINARY.read_bytes(), 0o755, SYSTEM)
         candidate.replace(PROGRAM)
-        put(BIN / "status", b"running\n", 0o644, UPDATER)
+        put(BIN / "status", b"running\n", 0o644, SYSTEM)
 
     def verify_rollback(self, action, *args):
-        result = self.updater(action, UPDATER, *args)
+        result = self.maintenance(action, *args)
         self.assertEqual(result.returncode, 43, result)
         self.assertEqual(PROGRAM.read_bytes(), OLD)
         self.assertEqual((BIN / "version").read_text().strip(), "0.0.0")
         self.assertEqual((BIN / "status").read_text().strip(), "rollback")
         self.assertFalse((WORK / "transaction").exists())
         self.assertFalse((WORK / "backup").exists())
-        self.assertEqual(self.updater("apply").returncode, 0)
+        self.assertEqual(self.maintenance("apply").returncode, 0)
+
+    def test_service_cannot_run_root_transaction(self):
+        result = self.maintenance("apply", user=SERVICE[0], group=SERVICE[1], extra_groups=[])
+        self.assertNotEqual(result.returncode, 0, result)
+        self.assertIn("upgrade transactions require root:root", result.stderr)
+        self.assertEqual((BIN / "status").read_text().strip(), "idle")
+
+    def test_symlink_request_does_not_follow_target(self):
+        target = ROOT / "data"
+        request = INBOX / "request"
+        request.symlink_to(target)
+        result = self.maintenance("apply")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertTrue(target.is_dir())
+        self.assertTrue(request.is_symlink())
+        self.assertFalse((WORK / "transaction").exists())
 
     def test_no_request_is_idle(self):
-        result = self.updater("apply")
+        result = self.maintenance("apply")
         self.assertEqual(result.returncode, 0, result)
         self.assertEqual(PROGRAM.read_bytes(), OLD)
         self.assertFalse((WORK / "transaction").exists())
@@ -108,7 +125,7 @@ class IsolatedUpdateTest(unittest.TestCase):
         request = INBOX / "request"
         directory(request, 0o755, SERVICE)
         (request / "fixture").write_text("untouched")
-        result = self.updater("apply")
+        result = self.maintenance("apply")
         self.assertNotEqual(result.returncode, 0, result)
         self.assertEqual((BIN / "status").read_text().strip(), "failed")
         self.assertEqual(PROGRAM.read_bytes(), OLD)
@@ -121,14 +138,14 @@ class IsolatedUpdateTest(unittest.TestCase):
 
     def test_failed_health_rolls_back(self):
         self.switched("1.2.3")
-        self.verify_rollback("verify")
+        self.verify_rollback("verify", str(DEFAULT_PORT))
 
-    def test_mutable_program_runs_only_as_service_uid(self):
-        put(PROGRAM, b'#!/bin/sh\nid -u; id -g; grep "^NoNewPrivs:" /proc/self/status\n', 0o755, UPDATER)
-        rejected = self.updater("start", (0, 0))
+    def test_program_runs_only_as_service_uid(self):
+        put(PROGRAM, b'#!/bin/sh\nid -u; id -g; grep "^NoNewPrivs:" /proc/self/status\n', 0o755, SYSTEM)
+        rejected = self.maintenance("start", "127.0.0.1", identity=SYSTEM)
         self.assertNotEqual(rejected.returncode, 0, rejected)
         self.assertEqual(rejected.stdout, "")
-        result = self.updater("start", SERVICE)
+        result = self.maintenance("start", "127.0.0.1")
         self.assertEqual(result.returncode, 0, result)
         uid, gid, no_new_privs = result.stdout.splitlines()
         self.assertEqual((uid, gid), tuple(map(str, SERVICE)))
@@ -139,7 +156,7 @@ class IsolatedUpdateTest(unittest.TestCase):
         endpoint = f"http://127.0.0.1:{port}/api/auth/status"
         expected = subprocess.check_output([APP_BINARY, "--version"], text=True).split()[-1]
         with subprocess.Popen(
-            [UPDATER_BINARY, "start", ids(SERVICE), "127.0.0.1"],
+            [APP_BINARY, "maintenance", "start", ids(SERVICE), "127.0.0.1"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         ) as app:
@@ -160,33 +177,33 @@ class IsolatedUpdateTest(unittest.TestCase):
                 app.terminate()
                 app.wait(timeout=5)
 
-    def verify_success(self, port, *verify_args):
+    def verify_success(self, port):
         version = subprocess.check_output([APP_BINARY, "--version"], text=True).split()[-1]
         self.switched(version)
-        resolved = self.updater("port", SERVICE)
+        resolved = self.maintenance("port")
         self.assertEqual(resolved.returncode, 0, resolved)
         self.assertEqual(resolved.stdout.strip(), str(port))
         with self.running_daemon(port):
-            ready = self.updater("ready", SERVICE, version)
+            ready = self.maintenance("ready", version)
             self.assertEqual(ready.returncode, 0, ready)
-            result = self.updater("verify", UPDATER, *verify_args)
+            result = self.maintenance("verify", str(port))
             self.assertEqual(result.returncode, 0, result)
             self.assertEqual((BIN / "version").read_text().strip(), version)
             self.assertEqual((BIN / "status").read_text().strip(), "success")
             self.assertFalse((WORK / "transaction").exists())
             self.assertFalse((WORK / "backup").exists())
 
-    def test_default_port_legacy_verify(self):
+    def test_default_port_verify(self):
         self.verify_success(DEFAULT_PORT)
 
     def test_custom_port_verified_by_actual_daemon(self):
         self.write_config(CUSTOM_PORT)
         # 'port' uses the same read permissions as start and ready after dropping
-        # privileges. In particular, the upgrade account cannot read config.toml.
-        forbidden = self.updater("port", UPDATER)
+        # privileges. In particular, another account cannot read config.toml.
+        forbidden = self.maintenance("port", identity=OTHER)
         self.assertNotEqual(forbidden.returncode, 0, forbidden)
         self.assertEqual(forbidden.stdout, "")
-        self.verify_success(CUSTOM_PORT, str(CUSTOM_PORT))
+        self.verify_success(CUSTOM_PORT)
 
     def test_custom_port_wrong_version_rolls_back(self):
         self.write_config(CUSTOM_PORT)
@@ -200,5 +217,6 @@ if __name__ == "__main__":
         raise SystemExit("Run this test as root in a disposable Linux container")
     if ROOT.exists() or ROOT.is_symlink():
         raise SystemExit(f"Test requires a fresh container with no {ROOT}")
-    APP_BINARY, UPDATER_BINARY = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
+    (binary,) = sys.argv[1:]
+    APP_BINARY = Path(binary).resolve(strict=True)
     unittest.main(argv=sys.argv[:1])
