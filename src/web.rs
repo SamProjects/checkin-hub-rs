@@ -164,6 +164,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/auth/logs", get(auth_login_logs))
         // Protected API endpoints
         .route("/api/dashboard", get(get_dashboard))
+        .route("/api/cron/preview", post(preview_cron))
         .route("/api/tasks", get(list_tasks).post(create_task))
         .route("/api/tasks/{id}", put(update_task).delete(delete_task))
         .route("/api/tasks/{id}/toggle", post(toggle_task))
@@ -526,6 +527,65 @@ fn validate_task(config: &AppConfig, task: &TaskPayload, args: &[String]) -> Res
     }
 }
 
+#[derive(Deserialize)]
+struct CronPreviewPayload {
+    cron: String,
+    retry: bool,
+}
+
+fn parse_retry_cron(expression: &str) -> anyhow::Result<cron::Schedule> {
+    anyhow::ensure!(
+        matches!(expression.split_whitespace().count(), 5 | 6),
+        "重试 Cron 须包含 5 或 6 个字段"
+    );
+    crate::scheduler::parse_cron(expression)
+        .map_err(|err| anyhow::anyhow!("重试 Cron 无效：{err}"))
+}
+
+fn cron_preview_times(
+    body: &CronPreviewPayload,
+    now: chrono::DateTime<chrono_tz::Tz>,
+) -> anyhow::Result<Vec<String>> {
+    let schedule = if body.retry {
+        parse_retry_cron(&body.cron)?
+    } else {
+        crate::scheduler::parse_cron(&body.cron)
+            .map_err(|err| anyhow::anyhow!("Cron 表达式无效：{err}"))?
+    };
+    Ok(schedule
+        .after(&now)
+        .filter(|time| *time > now)
+        .take(10)
+        .map(|time| time.to_rfc3339())
+        .collect())
+}
+
+async fn preview_cron(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<CronPreviewPayload>,
+) -> Response {
+    if let Err(error) = verify_auth(&st.db, &headers) {
+        return error.into_response();
+    }
+    let Ok(timezone) = st.config.global.timezone.parse::<chrono_tz::Tz>() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "服务时区配置无效"})),
+        )
+            .into_response();
+    };
+    let now = chrono::Utc::now().with_timezone(&timezone);
+    match cron_preview_times(&body, now) {
+        Ok(times) => Json(json!({"timezone": timezone.name(), "times": times})).into_response(),
+        Err(error) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
 fn task_retry_settings<'a>(
     body: &'a TaskPayload,
     previous: Option<(&'a str, i64)>,
@@ -537,12 +597,7 @@ fn task_retry_settings<'a>(
     if retry_cron.is_empty() {
         anyhow::ensure!(max_retries == 0, "启用重试时须填写重试 Cron");
     } else {
-        anyhow::ensure!(
-            matches!(retry_cron.split_whitespace().count(), 5 | 6),
-            "重试 Cron 须包含 5 或 6 个字段"
-        );
-        crate::scheduler::parse_cron(retry_cron)
-            .map_err(|err| anyhow::anyhow!("重试 Cron 无效：{err}"))?;
+        parse_retry_cron(retry_cron)?;
     }
     Ok((retry_cron, max_retries))
 }
@@ -2306,6 +2361,46 @@ async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl In
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_regular_and_retry_crons_in_the_service_timezone() {
+        use chrono::TimeZone;
+
+        let now = chrono_tz::Asia::Shanghai
+            .with_ymd_and_hms(2026, 1, 1, 8, 0, 0)
+            .unwrap();
+        let preview = |cron: &str, retry| {
+            cron_preview_times(
+                &CronPreviewPayload {
+                    cron: cron.to_owned(),
+                    retry,
+                },
+                now,
+            )
+        };
+
+        for retry in [false, true] {
+            let times = preview("* * * * *", retry).unwrap();
+            assert_eq!(times.len(), 10);
+            assert_eq!(times[0], "2026-01-01T08:01:00+08:00");
+            let times = preview("*/5 * * * * *", retry).unwrap();
+            assert_eq!(times.len(), 10);
+            assert_eq!(times[0], "2026-01-01T08:00:05+08:00");
+        }
+
+        let yearly = "0 0 9 1 1 * 2026";
+        assert_eq!(
+            preview(yearly, false).unwrap(),
+            ["2026-01-01T09:00:00+08:00"]
+        );
+        assert!(preview(yearly, true).is_err());
+        assert!(preview("0 0 8 1 1 * 2026", false).unwrap().is_empty());
+        assert!(preview("61 * * * *", false)
+            .unwrap_err()
+            .to_string()
+            .contains("无效"));
+        assert!(preview("", true).is_err());
+    }
 
     #[test]
     fn task_retry_options_validate_and_preserve_existing_settings() {
