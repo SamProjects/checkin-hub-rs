@@ -1142,7 +1142,12 @@ export default function App() {
             {taskModal.task_type === "exec" && <div className="field"><label>命令参数（每行一个，须与本机启用的同名 TOML 任务完全一致）</label>
               <textarea value={taskModal.argsText} onChange={e => setTaskModal({...taskModal, argsText: e.target.value})} /></div>}
             <div className="field"><label>超时（秒）</label><input required type="number" min="1" value={taskModal.timeout} onChange={e => setTaskModal({...taskModal, timeout: e.target.value})} /></div>
-            <div className="field"><label>Cron 表达式（5、6 或 7 段）</label><input type="text" className="mono" value={taskModal.cron} onChange={e => setTaskModal({ ...taskModal, cron: e.target.value })} required /></div>
+            <div className="field">
+              <label htmlFor="task-cron">Cron 表达式（5、6 或 7 段）</label>
+              <input id="task-cron" type="text" className="mono" value={taskModal.cron}
+                onChange={e => setTaskModal({ ...taskModal, cron: e.target.value })} required />
+              <CronPreview cron={taskModal.cron} />
+            </div>
             <div className="field"><label htmlFor="task-labels">标签</label>
               <input id="task-labels" type="text" value={taskModal.labels} onChange={e => setTaskModal({ ...taskModal, labels: e.target.value })} />
             </div>
@@ -1171,6 +1176,7 @@ export default function App() {
                 <label htmlFor="task-retry-cron">重试 Cron（5 或 6 段）</label>
                 <input id="task-retry-cron" type="text" className="mono" required placeholder="*/15 * * * *"
                   value={taskModal.retry_cron} onChange={e => setTaskModal({ ...taskModal, retry_cron: e.target.value })} />
+                <CronPreview cron={taskModal.retry_cron} retry />
               </div>
             )}
             <div className="field"><label>随机浮动时间 (避免集中触发被风控)</label>
@@ -1428,6 +1434,90 @@ export default function App() {
       </Modal>
 
       {toastMsg && <div className="toast">{toastMsg}</div>}
+    </div>
+  );
+}
+
+type CronPreviewResult = { timezone: string; times: string[] };
+
+const cronPreviewFormat: Intl.DateTimeFormatOptions = {
+  year: "numeric", month: "2-digit", day: "2-digit", weekday: "short",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+};
+
+function formatCronTime(value: string, timezone: string) {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return value;
+  try {
+    return new Intl.DateTimeFormat("zh-CN", { ...cronPreviewFormat, timeZone: timezone }).format(date);
+  } catch {
+    // RFC3339 carries the scheduled wall time even if this browser lacks the server's time zone.
+    const wallTime = new Date(value.replace(/(?:Z|[+-][0-9]{2}:[0-9]{2})$/, "Z"));
+    return new Intl.DateTimeFormat("zh-CN", { ...cronPreviewFormat, timeZone: "UTC" }).format(wallTime);
+  }
+}
+
+function CronPreview({ cron, retry = false }: { cron: string; retry?: boolean }) {
+  const expression = cron.trim();
+  const [preview, setPreview] = useState<{
+    expression: string; retry: boolean; result: CronPreviewResult | null; error?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setPreview(null);
+    if (!expression) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await api<CronPreviewResult>("/api/cron/preview", {
+          method: "POST", body: JSON.stringify({ cron: expression, retry }), signal: controller.signal,
+        });
+        if (typeof result.timezone !== "string" || !Array.isArray(result.times)) {
+          throw new Error("服务器返回的预览格式无效");
+        }
+        if (!controller.signal.aborted) setPreview({ expression, retry, result });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setPreview({ expression, retry, result: null, error: error instanceof Error ? error.message : "请求失败" });
+        }
+      }
+    }, 350);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [expression, retry]);
+
+  const current = preview?.expression === expression && preview.retry === retry ? preview : null;
+  const result = current?.result;
+  const next = result?.times[0];
+
+  return (
+    <div className="cron-preview">
+      <div className="cron-preview-status" role="status">
+        {!expression ? "输入 Cron 表达式以预览"
+          : !current ? "正在计算预览…"
+          : current.error ? <span className="cron-preview-error">预览失败：{current.error}</span>
+          : !next ? <>该表达式没有未来时刻 <small>（{result?.timezone}）</small></>
+          : <>
+              <strong>{retry ? "下一候选时间" : "下一次计划"}</strong>
+              <time dateTime={next}>{formatCronTime(next, result.timezone)}</time>
+              <small>（{result.timezone}）</small>
+            </>}
+      </div>
+      {next && (
+        <details className="cron-preview-details">
+          <summary>未来 10 次</summary>
+          <ol>
+            {result.times.slice(0, 10).map((time, index) => (
+              <li key={index}><time dateTime={time}>{formatCronTime(time, result.timezone)}</time></li>
+            ))}
+          </ol>
+        </details>
+      )}
+      <small>{retry
+        ? "仅显示表达式候选时间。定时任务失败后，才会按重试次数限制在下轮正常计划前触发。"
+        : "预览为 Cron 计划时间，不含随机浮动。"}</small>
     </div>
   );
 }

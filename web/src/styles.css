@@ -626,3 +626,40 @@ pre.log-pre {
   color: light-dark(#1d4ed8, #93c5fd);
   text-underline-offset: 3px;
 }
+
+.cron-preview {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.cron-preview-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 6px;
+}
+
+.cron-preview small {
+  color: var(--text-secondary);
+}
+
+.cron-preview-error {
+  color: light-dark(#991b1b, #fecaca);
+}
+
+.cron-preview-details summary {
+  width: fit-content;
+  padding: 4px 0;
+  color: light-dark(#1d4ed8, #93c5fd);
+  cursor: pointer;
+}
+
+.cron-preview-details ol {
+  margin: 0 0 6px;
+  padding-inline-start: 24px;
+}
