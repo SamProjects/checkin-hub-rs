@@ -1543,7 +1543,7 @@ function UpdatePolicy() {
     <div className="card">
       <div className="card-header"><h3 className="card-title">自动升级与备份保留</h3></div>
       <p>系统每 6 小时检查一次更新。仅明确标记兼容的紧邻补丁可自动升级。其他更新会提醒管理员人工处理，跨版本系列请遵循发布说明。</p>
-      <p>每次在面板手动或自动升级前，系统都会将配置、数据和插件高压缩备份至 <code>data_dir/update-backups</code>。备份失败会中止升级，升级成功后才会清理旧备份。备份含敏感密钥，请限制访问。</p>
+      <p>每次在面板手动或自动升级前，系统都会将配置、数据和插件高压缩备份至 <code>data_dir/update-backups</code>。备份失败会中止升级。新备份成功写入后按策略清理旧备份，按天保留会在下次备份时清理过期文件。备份含敏感密钥，请限制访问。</p>
       {policy ? (
         <form onSubmit={save}>
           <div className="field">
