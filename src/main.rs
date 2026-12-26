@@ -78,6 +78,9 @@ enum Commands {
         #[command(subcommand)]
         action: PluginAction,
     },
+    /// Back up existing data before a managed reinstallation
+    #[command(hide = true)]
+    BackupBeforeInstall,
     /// Generate a starter config.toml in the current directory
     Init,
 }
@@ -177,6 +180,19 @@ async fn run(cli: Cli, command: Commands) -> Result<()> {
         .init();
 
     match command {
+        Commands::BackupBeforeInstall => tokio::task::spawn_blocking(move || {
+            let cfg = load_or_default_config(&cli.config)?;
+            let data = &cfg.global.data_dir;
+            match std::fs::symlink_metadata(data.join("checkin.db")) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+            let (mode, keep) = vault::read_update_retention(data)?;
+            let archive = backup::create(&cli.config, data, &cfg.global.plugins_dir, &mode, keep)?;
+            println!("已创建升级前备份：{}", archive.display());
+            Ok(())
+        }).await?,
         Commands::Init => {
             if cli.config.exists() {
                 return Err(anyhow!(

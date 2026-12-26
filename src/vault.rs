@@ -79,6 +79,33 @@ fn register(db: &Connection, key: Arc<LessSafeKey>) -> Result<()> {
     Ok(())
 }
 
+pub fn read_update_retention(dir: &Path) -> Result<(String, u32)> {
+    let db = Connection::open_with_flags(
+        dir.join("checkin.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    let key = load_key(&dir.join("secrets.key"), true)?;
+    register(&db, Arc::new(key))?;
+    let value: Option<String> = db.query_row(
+        "SELECT unseal('setting:update_policy', value) FROM settings WHERE key='update_policy'",
+        [],
+        |row| row.get(0),
+    ).optional()?;
+    #[derive(serde::Deserialize)]
+    struct Retention {
+        mode: String,
+        keep: u32,
+    }
+    let Some(value) = value else { return Ok(("count".into(), 3)); };
+    let policy: Retention = serde_json::from_str(&value)?;
+    ensure!(
+        matches!((policy.mode.as_str(), policy.keep), ("count", 1..=30) | ("days", 1..=365)),
+        "备份保留策略无效"
+    );
+    Ok((policy.mode, policy.keep))
+}
+
 pub fn attach(db: &mut Connection, dir: &Path, kv: bool) -> Result<()> {
     db.execute_batch("PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF;")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

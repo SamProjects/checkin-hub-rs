@@ -329,6 +329,10 @@ activate_installation() (
         [ ! -L "$app/bin/.work" ] && absent "$app/bin/.work/transaction" ||
             die '仍有旧升级事务，请等待恢复后重试。'
     fi
+    if ! absent "$config" || ! absent "$app/data/checkin.db"; then
+        (cd "$app" && "$source_dir/checkin-hub-rs" --run-as "$service_ids" -c "$config" backup-before-install 8>&- 9>&-) ||
+            die '升级前数据备份失败，安装已停止。'
+    fi
     touch "$stage/retain"
     for name in data plugins; do
         dir=$app/$name
