@@ -1040,7 +1040,8 @@ export default function App() {
                       <button className="btn primary"
                         disabled={updating || onlineUpdate.status === "pending" || onlineUpdate.status === "running"}
                         onClick={() => {
-                          if (window.confirm(`确认升级至 ${updateInfo.latest}？系统会先备份配置、数据和插件。升级时服务可能短暂中断。`)) {
+                          const review = updateInfo.review_reason ? `\n\n审核提示：${updateInfo.review_reason}` : "";
+                          if (window.confirm(`确认升级至 ${updateInfo.latest}？系统会先备份配置、数据和插件。升级时服务可能短暂中断。${review}`)) {
                             void monitorUpdate(updateInfo.latest, true);
                           }
                         }}>在线升级</button>
@@ -1051,7 +1052,7 @@ export default function App() {
                   {onlineUpdate && (
                     <p role="status" className={onlineUpdate.status === "failed" || onlineUpdate.status === "rollback" ? "security-alert" : undefined}>
                       {updateStatusText[onlineUpdate.status]}
-                      {!onlineUpdate.enabled && <>。新部署请由管理员使用官方 Linux 发布包中的 <code>install.sh</code> 安装并注册服务。已有旧版升级助手的部署可继续使用。升级程序使用内置的发布公钥验证更新包。</>}
+                      {!onlineUpdate.enabled && <>。新部署请由管理员使用官方 Linux 发布包中的 <code>install.sh</code> 安装并注册服务。已有旧版升级助手的部署须按发布说明迁移至官方单程序布局，才能将升级请求绑定到所选版本。升级程序使用内置的发布公钥验证更新包。</>}
                     </p>
                   )}
                   {updateMessage && <p role="status">{updateMessage}</p>}
@@ -1071,7 +1072,7 @@ export default function App() {
                     </div>
                   )}
                 </div>
-                <UpdatePolicy />
+                <UpdatePolicy canEnable={onlineUpdate?.enabled !== false} />
               </div>
             )}
 
@@ -1500,7 +1501,7 @@ export default function App() {
 
 type OnlineUpdatePolicy = { enabled: boolean; mode: "count" | "days"; keep: number };
 
-function UpdatePolicy() {
+function UpdatePolicy({ canEnable }: { canEnable: boolean }) {
   const [policy, setPolicy] = useState<OnlineUpdatePolicy | null>(null);
   const [keep, setKeep] = useState("3");
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -1556,8 +1557,9 @@ function UpdatePolicy() {
       {policy ? (
         <form onSubmit={save}>
           <div className="field">
-            <label><input type="checkbox" checked={policy.enabled} disabled={saving}
+            <label><input type="checkbox" checked={policy.enabled} disabled={saving || (!canEnable && !policy.enabled)}
               onChange={e => setPolicy({ ...policy, enabled: e.target.checked })} /> 启用自动升级（默认关闭）</label>
+            {!canEnable && <small>当前部署未启用在线升级。按发布说明完成安装或迁移后可开启自动升级；备份保留策略仍可保存。</small>}
           </div>
           <div className="field">
             <label htmlFor="update-backup-mode">备份保留方式</label>
