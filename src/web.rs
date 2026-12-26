@@ -31,6 +31,7 @@ pub struct WebState {
     pub store: KvStore,
     pub config: Arc<AppConfig>,
     pub setup_code: Option<Arc<str>>,
+    pub config_path: std::path::PathBuf,
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -185,6 +186,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/system/github-proxy", get(get_github_proxy).put(save_github_proxy))
         .route("/api/system/update/check", get(check_update))
         .route("/api/system/update/status", get(get_update_status))
+        .route("/api/system/update/policy", get(get_update_policy).post(save_update_policy))
         .route("/api/system/update", post(request_update))
         .fallback(static_handler)
         .layer(axum::middleware::from_fn(reject_cross_origin_api_requests))
@@ -2319,10 +2321,9 @@ fn installed_update_status() -> UpdateStatus {
         let gid = unsafe { libc::getegid() };
         let exe = std::env::current_exe().ok()?;
         let root = Path::new("/opt/checkin-hub-rs");
-        let legacy_bin = root.join("checkin-hub-rs");
         let bin_dir = root.join("bin");
         let panel_bin = bin_dir.join("checkin-hub-rs");
-        if uid == 0 || (exe != legacy_bin && exe != panel_bin) {
+        if uid == 0 || gid == 0 || exe != panel_bin {
             return None;
         }
 
@@ -2338,64 +2339,21 @@ fn installed_update_status() -> UpdateStatus {
         if !inbox.is_dir() || inbox.uid() != uid {
             return None;
         }
-        let (status_path, status_uid, status_gid, status_mode) = if exe == panel_bin {
-            let bin = fs::symlink_metadata(&bin_dir).ok()?;
-            let (owner_uid, owner_gid) = (bin.uid(), bin.gid());
-            if !bin.is_dir() || bin.mode() & 0o7777 != 0o755 || gid == 0 {
-                return None;
-            }
-            if (owner_uid, owner_gid) == (0, 0) {
-                if !root_owned_file(&panel_bin, 0o755)
-                    || !root_owned_file(&bin_dir.join("version"), 0o644)
-                    || !root_owned_file(&root.join("update-trigger.sh"), 0o755)
-                    || inbox.gid() != gid
-                    || inbox.mode() & 0o7777 != 0o700
-                {
-                    return None;
-                }
-            } else {
-                let panel = fs::symlink_metadata(&panel_bin).ok()?;
-                let updater = fs::symlink_metadata(root.join("checkin-updater")).ok()?;
-                if owner_uid == 0
-                    || owner_gid == 0
-                    || owner_uid == uid
-                    || owner_gid == gid
-                    || !panel.is_file()
-                    || panel.uid() != owner_uid
-                    || panel.mode() & 0o7777 != 0o755
-                    || !updater.is_file()
-                    || updater.uid() != 0
-                    || updater.mode() & 0o7777 != 0o755
-                    || inbox.gid() != owner_gid
-                    || inbox.mode() & 0o7777 != 0o770
-                {
-                    return None;
-                }
-            }
-            (
-                bin_dir.join("status"),
-                owner_uid,
-                (owner_uid == 0).then_some(owner_gid),
-                Some(0o644),
-            )
-        } else {
-            if inbox.mode() & 0o7777 != 0o700 {
-                return None;
-            }
-            for file in [
-                legacy_bin,
-                root.join("openwrt-update.sh"),
-                upgrade_dir.join("release.pub"),
-            ] {
-                let meta = fs::symlink_metadata(file).ok()?;
-                if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-                    return None;
-                }
-            }
-            (upgrade_dir.join("status"), 0, None, None)
-        };
+        let bin = fs::symlink_metadata(&bin_dir).ok()?;
+        if !bin.is_dir()
+            || (bin.uid(), bin.gid()) != (0, 0)
+            || bin.mode() & 0o7777 != 0o755
+            || inbox.gid() != gid
+            || inbox.mode() & 0o7777 != 0o700
+            || !root_owned_file(&panel_bin, 0o755)
+            || !root_owned_file(&bin_dir.join("version"), 0o644)
+            || !root_owned_file(&root.join("update-trigger.sh"), 0o755)
+        {
+            return None;
+        }
 
-        if !fs::symlink_metadata(&status_path).ok()?.is_file() {
+        let status_path = bin_dir.join("status");
+        if !root_owned_file(&status_path, 0o644) {
             return None;
         }
         let status_file = OpenOptions::new()
@@ -2404,13 +2362,7 @@ fn installed_update_status() -> UpdateStatus {
             .open(status_path)
             .ok()?;
         let meta = status_file.metadata().ok()?;
-        if !meta.is_file()
-            || meta.uid() != status_uid
-            || status_gid.is_some_and(|gid| meta.gid() != gid)
-            || !status_mode.map_or(meta.mode() & 0o022 == 0, |mode| {
-                meta.mode() & 0o7777 == mode
-            })
-        {
+        if !meta.is_file() || (meta.uid(), meta.gid()) != (0, 0) || meta.mode() & 0o7777 != 0o644 {
             return None;
         }
         let mut value = String::new();
@@ -2443,37 +2395,187 @@ async fn get_update_status(State(st): State<WebState>, headers: HeaderMap) -> Re
     installed_update_status().response(StatusCode::OK)
 }
 
-async fn request_update(
+#[derive(Deserialize, Serialize)]
+struct UpdatePolicy {
+    enabled: bool,
+    mode: String,
+    keep: u32,
+}
+
+impl Default for UpdatePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "count".into(),
+            keep: 3,
+        }
+    }
+}
+
+impl UpdatePolicy {
+    fn valid(&self) -> bool {
+        match self.mode.as_str() {
+            "count" => (1..=30).contains(&self.keep),
+            "days" => (1..=365).contains(&self.keep),
+            _ => false,
+        }
+    }
+}
+
+fn load_update_policy(db: &Database) -> anyhow::Result<UpdatePolicy> {
+    let Some(value) = db.get_setting("update_policy")? else {
+        return Ok(UpdatePolicy::default());
+    };
+    let policy: UpdatePolicy = serde_json::from_str(&value)?;
+    anyhow::ensure!(policy.valid(), "invalid persisted update policy");
+    Ok(policy)
+}
+
+fn update_error(code: StatusCode, message: &str) -> Response {
+    (code, Json(json!({"error": message}))).into_response()
+}
+
+async fn get_update_policy(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if let Err(err) = verify_auth(&st.db, &headers) {
+        return err.into_response();
+    }
+    match load_update_policy(&st.db) {
+        Ok(policy) => Json(policy).into_response(),
+        Err(_) => update_error(StatusCode::INTERNAL_SERVER_ERROR, "无法读取更新策略"),
+    }
+}
+
+async fn save_update_policy(
     State(st): State<WebState>,
     headers: HeaderMap,
-    uri: Uri,
-    body: axum::body::Bytes,
+    Json(policy): Json<UpdatePolicy>,
 ) -> Response {
     if let Err(err) = verify_auth(&st.db, &headers) {
         return err.into_response();
     }
-    let _guard = UPDATE_REQUEST_LOCK.lock().await;
-    let status = installed_update_status();
-    if !body.is_empty() || uri.query().is_some() {
-        return status.response(StatusCode::BAD_REQUEST);
+    if !policy.valid() {
+        return update_error(StatusCode::BAD_REQUEST, "备份保留设置无效");
     }
-    match status {
-        UpdateStatus::Disabled => status.response(StatusCode::FORBIDDEN),
-        UpdateStatus::Pending | UpdateStatus::Running => status.response(StatusCode::CONFLICT),
-        _ => match std::fs::create_dir(UPDATE_REQUEST) {
-            Ok(()) => UpdateStatus::Pending.response(StatusCode::ACCEPTED),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                installed_update_status().response(StatusCode::CONFLICT)
-            }
-            Err(err) => {
-                tracing::warn!(%err, "无法提交在线升级请求");
-                installed_update_status().response(StatusCode::INTERNAL_SERVER_ERROR)
-            }
-        },
+    let _guard = UPDATE_REQUEST_LOCK.lock().await;
+    match serde_json::to_string(&policy)
+        .map_err(anyhow::Error::from)
+        .and_then(|value| st.db.set_setting("update_policy", &value))
+    {
+        Ok(()) => Json(policy).into_response(),
+        Err(_) => update_error(StatusCode::INTERNAL_SERVER_ERROR, "无法保存更新策略"),
     }
 }
 
-fn release_version(version: &str) -> Option<[u64; 3]> {
+#[derive(Deserialize)]
+struct UpdateConfirmation {
+    version: String,
+    confirmed: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn publish_update(version: &str) -> anyhow::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let request = std::path::Path::new(UPDATE_REQUEST);
+    let approved = request.with_file_name("approved-version");
+    let temporary = request.with_file_name(format!(".approved-{}", random_hex(16)));
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(version.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, &approved)?;
+        if let Err(error) = std::fs::create_dir(request) {
+            let _ = std::fs::remove_file(&approved);
+            return Err(error.into());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(temporary);
+    }
+    result
+}
+
+#[cfg(not(target_os = "linux"))]
+fn publish_update(_: &str) -> anyhow::Result<()> {
+    anyhow::bail!("online updates require a managed Linux installation")
+}
+
+// Call with UPDATE_REQUEST_LOCK held throughout backup and request publication.
+async fn backup_and_queue(st: &WebState, policy: UpdatePolicy, latest: &str) -> anyhow::Result<()> {
+    let approved = latest.strip_prefix('v').unwrap_or(latest).to_owned();
+    anyhow::ensure!(
+        release_version(&approved).is_some(),
+        "invalid approved version"
+    );
+    let config = st.config_path.clone();
+    let data = st.config.global.data_dir.clone();
+    let plugins = st.config.global.plugins_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::backup::create(&config, &data, &plugins, &policy.mode, policy.keep)?;
+        publish_update(&approved)
+    })
+    .await??;
+    Ok(())
+}
+
+async fn request_update(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    Json(request): Json<UpdateConfirmation>,
+) -> Response {
+    if let Err(err) = verify_auth(&st.db, &headers) {
+        return err.into_response();
+    }
+    if !request.confirmed || release_version(&request.version).is_none() {
+        return update_error(StatusCode::BAD_REQUEST, "请确认检查结果中的升级版本");
+    }
+    // Keep the shared lock held even if the HTTP connection drops during backup.
+    tokio::spawn(async move {
+        let _guard = UPDATE_REQUEST_LOCK.lock().await;
+        let status = installed_update_status();
+        match status {
+            UpdateStatus::Disabled => return status.response(StatusCode::FORBIDDEN),
+            UpdateStatus::Pending | UpdateStatus::Running => {
+                return status.response(StatusCode::CONFLICT)
+            }
+            _ => (),
+        }
+        let release = match latest_release().await {
+            Ok(release) => release,
+            Err(err) => return update_error(StatusCode::BAD_GATEWAY, &err.to_string()),
+        };
+        if release.latest != request.version || !release.online_eligible {
+            return update_error(
+                StatusCode::CONFLICT,
+                "发布版本已变化或不可在线升级，请重新检查",
+            );
+        }
+        let queued = async {
+            let policy = load_update_policy(&st.db)?;
+            // Preserve the same-version suppression if this manual update rolls back.
+            st.db
+                .set_setting(&format!("update_attempted:{}", release.latest), "1")?;
+            backup_and_queue(&st, policy, &release.latest).await
+        }
+        .await;
+        match queued {
+            Ok(()) => UpdateStatus::Pending.response(StatusCode::ACCEPTED),
+            Err(err) => {
+                tracing::warn!(%err, "无法备份或提交在线升级请求");
+                update_error(StatusCode::INTERNAL_SERVER_ERROR, "备份或提交升级请求失败")
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| update_error(StatusCode::INTERNAL_SERVER_ERROR, "升级请求未完成"))
+}
+
+pub(crate) fn release_version(version: &str) -> Option<[u64; 3]> {
     let mut parts = version.strip_prefix('v').unwrap_or(version).split('.');
     let mut number = || {
         let part = parts.next()?;
@@ -2503,6 +2605,10 @@ fn release_is_eligible(
     let eligible_patch = release_version(current)
         .zip(release_version(latest))
         .is_some_and(|(current, latest)| latest[..2] == current[..2] && latest[2] > current[2]);
+    eligible_patch && signed_release_assets(target, assets)
+}
+
+fn signed_release_assets(target: &str, assets: &serde_json::Value) -> bool {
     let asset_name = format!("checkin-hub-rs-{target}.tar.gz");
     let signature_name = format!("{asset_name}.sig");
     let has_https_download = |asset: &serde_json::Value| {
@@ -2511,80 +2617,229 @@ fn release_is_eligible(
                 .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
         })
     };
-    eligible_patch
-        && assets.as_array().is_some_and(|assets| {
-            assets.iter().any(|asset| {
-                asset["name"].as_str() == Some(signature_name.as_str()) && has_https_download(asset)
-            }) && assets.iter().any(|asset| {
-                asset["name"].as_str() == Some(asset_name.as_str())
-                    && has_https_download(asset)
-                    && asset["digest"]
-                        .as_str()
-                        .and_then(|value| value.strip_prefix("sha256:"))
-                        .is_some_and(|digest| {
-                            digest.len() == 64
-                                && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        })
-            })
+    let Some(assets) = assets.as_array() else {
+        return false;
+    };
+    let exact_asset = |name: &str| {
+        let mut matching = assets
+            .iter()
+            .filter(|asset| asset["name"].as_str() == Some(name));
+        let asset = matching.next()?;
+        (matching.next().is_none() && has_https_download(asset)).then_some(asset)
+    };
+    exact_asset(&signature_name).is_some()
+        && exact_asset(&asset_name).is_some_and(|asset| {
+            asset["digest"]
+                .as_str()
+                .and_then(|value| value.strip_prefix("sha256:"))
+                .is_some_and(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
         })
 }
 
-async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl IntoResponse {
-    if let Err(e) = verify_auth(&st.db, &headers) {
-        return e.into_response();
-    }
+#[derive(Serialize)]
+struct ReleaseCheck {
+    current: &'static str,
+    latest: String,
+    has_update: bool,
+    online_eligible: bool,
+    auto_eligible: bool,
+    #[serde(skip)]
+    signed_assets: bool,
+    review_reason: String,
+    target: &'static str,
+    asset_url: Option<String>,
+    notes: String,
+}
+
+async fn latest_release() -> anyhow::Result<ReleaseCheck> {
     let current = env!("CARGO_PKG_VERSION");
     let target = current_target_triple();
     let client = reqwest::Client::builder()
         .user_agent("checkin-hub-rs")
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(20))
-        .build()
-        .unwrap();
+        .build()?;
 
     let url = "https://api.github.com/repos/SamProjects/checkin-hub-rs/releases/latest";
-    match client.get(url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            let v: serde_json::Value = resp.json().await.unwrap_or_default();
-            let latest_tag = v["tag_name"].as_str().unwrap_or("").to_string();
-            let has_update = release_is_newer(current, &latest_tag);
-            let online_eligible = installed_update_status().enabled()
-                && matches!(std::env::consts::ARCH, "aarch64" | "arm" | "x86_64")
-                && release_is_eligible(current, &latest_tag, target, &v["assets"]);
-            let notes = v["body"].as_str().unwrap_or("").to_string();
-            let asset_url = v["assets"]
-                .as_array()
-                .and_then(|arr| {
-                    arr.iter().find(|a| {
-                        a["name"]
-                            .as_str()
-                            .map(|n| n.contains(target))
-                            .unwrap_or(false)
-                    })
-                })
-                .and_then(|a| a["browser_download_url"].as_str())
-                .map(|s| s.to_string());
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(chunk.len() <= 1024 * 1024 - body.len(), "发布信息过大");
+        body.extend_from_slice(&chunk);
+    }
+    let v: serde_json::Value = serde_json::from_slice(&body)?;
+    let latest = v["tag_name"].as_str().unwrap_or("");
+    anyhow::ensure!(
+        latest.starts_with('v') && release_version(latest).is_some(),
+        "发布版本无效"
+    );
+    anyhow::ensure!(
+        v["draft"].as_bool() == Some(false) && v["prerelease"].as_bool() == Some(false),
+        "发布版本不稳定"
+    );
+    let has_update = release_is_newer(current, latest);
+    let online_eligible = installed_update_status().enabled()
+        && matches!(std::env::consts::ARCH, "aarch64" | "arm" | "x86_64")
+        && release_is_eligible(current, latest, target, &v["assets"]);
+    let notes = v["body"].as_str().unwrap_or("");
+    let review_reason = if has_update {
+        crate::update_policy::review_reason(current, latest, notes)
+            .or_else(|| (!online_eligible).then_some("缺少当前平台的签名资产或未启用在线升级"))
+    } else {
+        None
+    };
+    let asset_url = v["assets"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| a["name"].as_str().is_some_and(|name| name.contains(target)))
+        })
+        .and_then(|a| a["browser_download_url"].as_str())
+        .map(str::to_owned);
 
-            Json(json!({
-                "current": current,
-                "latest": latest_tag,
-                "has_update": has_update,
-                "online_eligible": online_eligible,
-                "target": target,
-                "asset_url": asset_url,
-                "notes": notes,
-            }))
-            .into_response()
+    Ok(ReleaseCheck {
+        current,
+        latest: latest.to_owned(),
+        has_update,
+        online_eligible,
+        auto_eligible: has_update && online_eligible && review_reason.is_none(),
+        signed_assets: signed_release_assets(target, &v["assets"]),
+        review_reason: review_reason.unwrap_or("").to_owned(),
+        target,
+        asset_url,
+        notes: notes.to_owned(),
+    })
+}
+
+async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if let Err(e) = verify_auth(&st.db, &headers) {
+        return e.into_response();
+    }
+    match latest_release().await {
+        Ok(mut release) => {
+            if release.auto_eligible
+                && st
+                    .db
+                    .get_setting(&format!("update_notice:{}:review", release.latest))
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                release.auto_eligible = false;
+                release.review_reason = "此版本已标记为需要管理员确认".into();
+            }
+            Json(release).into_response()
         }
-        Ok(resp) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("检查更新失败: HTTP {}", resp.status()) })),
+        Err(err) => update_error(StatusCode::BAD_GATEWAY, &format!("检查更新失败：{err}")),
+    }
+}
+
+async fn notify_update_once(
+    st: &WebState,
+    version: &str,
+    kind: &str,
+    message: &str,
+) -> anyhow::Result<()> {
+    let key = format!("update_notice:{version}:{kind}");
+    if st.db.get_setting(&key)?.is_none() {
+        st.db.set_setting(&key, "1")?;
+        let config = st.db.get_notify_config(&st.config.notify);
+        Notifier::new(config)
+            .send("checkin-hub-rs 面板升级", message)
+            .await;
+    }
+    Ok(())
+}
+
+async fn automatic_update_tick(st: &WebState) -> anyhow::Result<()> {
+    let _guard = UPDATE_REQUEST_LOCK.lock().await;
+    let policy = load_update_policy(&st.db)?;
+    if !policy.enabled {
+        return Ok(());
+    }
+    let status = installed_update_status();
+    if matches!(
+        status,
+        UpdateStatus::Disabled | UpdateStatus::Pending | UpdateStatus::Running
+    ) {
+        return Ok(());
+    }
+    if let Some(queued) = st
+        .db
+        .get_setting("update_queued")?
+        .filter(|value| !value.is_empty())
+    {
+        if matches!(status, UpdateStatus::Failed | UpdateStatus::Rollback) {
+            notify_update_once(
+                st,
+                &queued,
+                "install",
+                &format!("{queued} 安装失败或已回滚，请在面板检查升级状态。"),
+            )
+            .await?;
+        }
+        st.db.set_setting("update_queued", "")?;
+    }
+
+    let release = latest_release().await?;
+    if !release.has_update || !release.signed_assets {
+        return Ok(());
+    }
+    let version = &release.latest;
+    if !release.auto_eligible {
+        return notify_update_once(
+            st,
+            version,
+            "review",
+            &format!("{version} 需要管理员确认：{}", release.review_reason),
         )
-            .into_response(),
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("检查更新网络异常: {err}") })),
+        .await;
+    }
+    let attempt = format!("update_attempted:{version}");
+    if st.db.get_setting(&attempt)?.is_some()
+        || st
+            .db
+            .get_setting(&format!("update_notice:{version}:review"))?
+            .is_some()
+    {
+        return Ok(());
+    }
+    st.db.set_setting(&attempt, "1")?;
+    st.db.set_setting("update_queued", version)?;
+    if let Err(err) = backup_and_queue(st, policy, version).await {
+        tracing::warn!(%err, %version, "自动升级备份或提交请求失败");
+        st.db.set_setting("update_queued", "")?;
+        notify_update_once(
+            st,
+            version,
+            "backup",
+            &format!("{version} 备份或提交请求失败，请在面板检查。"),
         )
-            .into_response(),
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn check_automatic_updates(st: WebState) {
+    use std::time::Duration;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    loop {
+        // As with manual requests, a cancelled supervisor cannot release the
+        // lock while the in-flight backup task is still writing.
+        let state = st.clone();
+        match tokio::spawn(async move { automatic_update_tick(&state).await }).await {
+            Ok(Err(err)) => tracing::warn!(%err, "自动检查升级失败"),
+            Err(err) => tracing::warn!(%err, "自动升级任务异常退出"),
+            Ok(Ok(())) => (),
+        }
+        tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
     }
 }
 
@@ -2762,6 +3017,7 @@ mod tests {
                 store: KvStore::open(&dir)?,
                 config: Arc::new(config),
                 setup_code: None,
+                config_path: dir.join("config.toml"),
             };
             let source = "https://example.com/demo.js";
             let id = st.db.upsert_subscription(
@@ -2941,6 +3197,7 @@ mod tests {
             store: KvStore::open(&dir).unwrap(),
             config: Arc::new(toml::from_str("").unwrap()),
             setup_code: None,
+                config_path: dir.join("config.toml"),
         }));
         for (site, origin, expected) in [
             (Some("cross-site"), None, StatusCode::FORBIDDEN),
@@ -2996,7 +3253,7 @@ mod tests {
         cfg.global.plugins_dir = dir.join("plugins");
         let state = WebState {
             db: db.clone(), store: KvStore::open(&dir).unwrap(),
-            config: Arc::new(cfg), setup_code: Some(code.clone()),
+            config: Arc::new(cfg), setup_code: Some(code.clone()), config_path: dir.join("config.toml"),
         };
         let payload = |setup_code| Json(AuthPayload {
             setup_code, username: "admin".to_owned(), password: random_hex(16),
@@ -3019,24 +3276,32 @@ mod tests {
         let update_status: serde_json::Value = serde_json::from_slice(&update_status).unwrap();
         assert_eq!(update_status["status"], "disabled");
         assert_eq!(update_status["enabled"], false);
-        for (uri, body, expected) in [
-            ("/api/system/update", "{}", StatusCode::BAD_REQUEST),
-            (
-                "/api/system/update?version=v0.3.3",
-                "",
-                StatusCode::BAD_REQUEST,
-            ),
-            ("/api/system/update", "", StatusCode::FORBIDDEN),
+        for (version, confirmed, expected) in [
+            ("v0.3.10", false, StatusCode::BAD_REQUEST),
+            ("invalid", true, StatusCode::BAD_REQUEST),
+            ("v0.3.10", true, StatusCode::FORBIDDEN),
         ] {
             let response = request_update(
                 State(state.clone()),
                 headers.clone(),
-                uri.parse().unwrap(),
-                body.into(),
+                Json(UpdateConfirmation { version: version.into(), confirmed }),
             )
             .await;
             assert_eq!(response.status(), expected);
         }
+        assert_eq!(load_update_policy(&db).unwrap().keep, 3);
+        assert!(!load_update_policy(&db).unwrap().enabled);
+        let invalid = save_update_policy(
+            State(state.clone()), headers.clone(),
+            Json(UpdatePolicy { enabled: true, mode: "count".into(), keep: 31 }),
+        ).await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let saved = save_update_policy(
+            State(state.clone()), headers.clone(),
+            Json(UpdatePolicy { enabled: true, mode: "days".into(), keep: 365 }),
+        ).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(load_update_policy(&db).unwrap().keep, 365);
         let content = "// @domains none\nexport function run() {}";
         let save = |approvals| Json(SaveScriptPayload {
             name: "reviewed.js".to_owned(),

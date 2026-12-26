@@ -236,6 +236,7 @@ pub async fn run_daemon(
     store: KvStore,
     host: String,
     port: u16,
+    config_path: std::path::PathBuf,
 ) -> Result<()> {
     let tz: Tz = config
         .global
@@ -245,12 +246,14 @@ pub async fn run_daemon(
 
     // Start Web UI server in background
     let web_state = crate::web::WebState {
+        config_path,
         setup_code: crate::web::setup_code(&db, &config.global.data_dir)?,
         db: db.clone(),
         store: store.clone(),
         config: Arc::clone(&config),
     };
     let subscriptions_handle = tokio::spawn(sync_subscriptions(web_state.clone()));
+    let update_handle = tokio::spawn(crate::web::check_automatic_updates(web_state.clone()));
     let server = crate::web::serve(web_state, &host, port);
 
     // Keep a single next occurrence per task. A wake-up can coalesce missed
@@ -387,6 +390,7 @@ pub async fn run_daemon(
     };
     sched_handle.abort();
     subscriptions_handle.abort();
+    update_handle.abort();
     result
 }
 

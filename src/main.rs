@@ -1,4 +1,6 @@
+mod backup;
 mod config;
+mod update_policy;
 mod db;
 mod domains;
 mod notify;
@@ -210,7 +212,7 @@ async fn run(cli: Cli, command: Commands) -> Result<()> {
             let db = Database::open(&cfg.global.data_dir)?;
             db.seed_from_config(&cfg)?;
             let kv = KvStore::open(&cfg.global.data_dir)?;
-            scheduler::run_daemon(cfg, db, kv, host, port).await
+            scheduler::run_daemon(cfg, db, kv, host, port, cli.config).await
         }
         Commands::Run { task, no_notify } => {
             let cfg = load_or_default_config(&cli.config)?;
