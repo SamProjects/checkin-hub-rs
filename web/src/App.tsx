@@ -21,7 +21,10 @@ import {
   Save,
   Send,
 } from "lucide-react";
-import { api, applyTheme, fmtJitter, fmtMs, TOKEN_KEY } from "./api";
+import {
+  api, applyTheme, clearAuthToken, fmtJitter, fmtMs, getAuthToken, hasRememberedLogin,
+  REMEMBERED_TOKEN_KEY, SESSION_EXPIRED_EVENT, storeAuthToken,
+} from "./api";
 import { Modal } from "./Modal";
 
 type TabKey = "dashboard" | "tasks" | "subs" | "envs" | "scripts" | "logs" | "settings";
@@ -114,7 +117,8 @@ function hasSecurityAlert(...parts: unknown[]) {
 
 export default function App() {
   const [auth, setAuth] = useState<{ initialized: boolean; authenticated: boolean; username: string; version: string } | null>(null);
-  const [authUser, setAuthUser] = useState("admin");
+  const [authUser, setAuthUser] = useState("");
+  const [rememberLogin, setRememberLogin] = useState(false);
   const [setupCode, setSetupCode] = useState("");
   const [authPass, setAuthPass] = useState("");
   const [tab, setTab] = useState<TabKey>("dashboard");
@@ -158,7 +162,7 @@ export default function App() {
   // Forms
   const [subForm, setSubForm] = useState<SubscriptionForm>(emptySubscription);
   const [discoveredPlugins, setDiscoveredPlugins] = useState<{ id: string; file_count: number }[]>([]);
-  const [pwdForm, setPwdForm] = useState({ username: "admin", password: "" });
+  const [pwdForm, setPwdForm] = useState({ username: "", password: "" });
   const [notifyForm, setNotifyForm] = useState<Record<string, string>>({});
 
   const closeSubscription = () => {
@@ -182,20 +186,35 @@ export default function App() {
   };
 
   const boot = async () => {
+    const token = getAuthToken();
     const st = await api("/api/auth/status");
+    if (getAuthToken() !== token) return;
+    if (!st.authenticated && token) clearAuthToken();
     setAuth({
       initialized: st.initialized,
       authenticated: st.authenticated,
-      username: st.username || "admin",
+      username: st.username || "",
       version: st.version || "0.1.0",
     });
     if (st.authenticated) {
-      setPwdForm(f => ({ ...f, username: st.username || "admin" }));
+      setPwdForm(f => ({ ...f, username: st.username || "" }));
       loadDashboard();
     }
   };
 
-  useEffect(() => { boot(); }, []);
+  useEffect(() => {
+    const reload = () => window.location.reload();
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === REMEMBERED_TOKEN_KEY) reload();
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, reload);
+    window.addEventListener("storage", onStorage);
+    void boot();
+    return () => {
+      window.removeEventListener(SESSION_EXPIRED_EVENT, reload);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
 
   const loadDashboard = async () => {
     try {
@@ -300,10 +319,10 @@ export default function App() {
   const postWithPluginReview = async (
     path: string, payload: Record<string, unknown> = {},
   ): Promise<PluginWriteResponse | null> => {
-    const token = sessionStorage.getItem(TOKEN_KEY);
+    const token = getAuthToken();
     let body = payload;
     for (;;) {
-      if (sessionStorage.getItem(TOKEN_KEY) !== token) return null;
+      if (getAuthToken() !== token) return null;
       const response = await api<PluginWriteResponse>(path, {
         method: "POST", body: JSON.stringify(body),
       });
@@ -316,7 +335,7 @@ export default function App() {
         throw new Error("服务器返回的插件授权清单无效");
       }
       const decision = reviewQueue.current.then(() => {
-        if (sessionStorage.getItem(TOKEN_KEY) !== token) return false;
+        if (getAuthToken() !== token) return false;
         return new Promise<boolean>(resolve => {
           reviewDecision.current = resolve;
           setPluginReview({ files, index: 0 });
@@ -416,7 +435,7 @@ export default function App() {
     try {
       const endpoint = auth?.initialized ? "/api/auth/login" : "/api/auth/setup";
       const res = await api(endpoint, { method: "POST", body: JSON.stringify({ username: authUser, password: authPass, setup_code: auth?.initialized ? undefined : setupCode }) });
-      sessionStorage.setItem(TOKEN_KEY, res.token);
+      storeAuthToken(res.token, rememberLogin);
       setSetupCode("");
       setAuthPass("");
       toast(auth?.initialized ? "登录成功" : "管理员初始化完成");
@@ -430,7 +449,7 @@ export default function App() {
     } catch {
       window.alert("服务器未确认注销。已清除本机会话，请检查网络并重新登录。");
     } finally {
-      sessionStorage.removeItem(TOKEN_KEY);
+      clearAuthToken();
       window.location.reload();
     }
   };
@@ -457,7 +476,14 @@ export default function App() {
             </div>
             <div className="field">
               <label>密码</label>
-              <input type="password" value={authPass} onChange={e => setAuthPass(e.target.value)} required minLength={6} autoComplete="current-password" />
+              <input type="password" value={authPass} onChange={e => setAuthPass(e.target.value)} required minLength={6}
+                autoComplete={auth.initialized ? "current-password" : "new-password"} />
+            </div>
+            <div className="field">
+              <label style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <input type="checkbox" checked={rememberLogin} onChange={e => setRememberLogin(e.target.checked)} />
+                记住登录状态（7 天）
+              </label>
             </div>
             <button type="submit" className="btn primary" style={{ width: "100%" }}>
               {auth.initialized ? "登录控制台" : "完成初始化"}
@@ -1076,8 +1102,9 @@ export default function App() {
                 <form onSubmit={async e => {
                   e.preventDefault();
                   try {
+                    const remember = hasRememberedLogin();
                     const r = await api("/api/auth/password", { method: "POST", body: JSON.stringify(pwdForm) });
-                    sessionStorage.setItem(TOKEN_KEY, r.token);
+                    storeAuthToken(r.token, remember);
                     setAuth(a => a ? { ...a, username: r.username } : null);
                     setPwdForm(f => ({ ...f, password: "" }));
                     toast("已更新");

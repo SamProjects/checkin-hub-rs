@@ -1,18 +1,47 @@
-export const TOKEN_KEY = "checkin_hub_token";
+const TOKEN_KEY = "checkin_hub_token";
+export const REMEMBERED_TOKEN_KEY = "checkin_hub_remembered_token";
+export const SESSION_EXPIRED_EVENT = "checkin-hub-session-expired";
 
 // Remove persistent credentials left by earlier clients.
 localStorage.removeItem(TOKEN_KEY);
+
+export function getAuthToken() {
+  return sessionStorage.getItem(TOKEN_KEY) ?? localStorage.getItem(REMEMBERED_TOKEN_KEY);
+}
+
+export function hasRememberedLogin() {
+  return sessionStorage.getItem(TOKEN_KEY) === null && localStorage.getItem(REMEMBERED_TOKEN_KEY) !== null;
+}
+
+export function clearAuthToken() {
+  sessionStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(REMEMBERED_TOKEN_KEY);
+}
+
+export function storeAuthToken(token: string, remember: boolean) {
+  if (remember) {
+    sessionStorage.removeItem(TOKEN_KEY);
+    localStorage.setItem(REMEMBERED_TOKEN_KEY, token);
+  } else {
+    localStorage.removeItem(REMEMBERED_TOKEN_KEY);
+    sessionStorage.setItem(TOKEN_KEY, token);
+  }
+}
 
 export async function api<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     ...(opts.headers as Record<string, string> | undefined),
   };
-  const token = sessionStorage.getItem(TOKEN_KEY);
+  const token = getAuthToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
   const res = await fetch(path, { ...opts, headers, mode: "same-origin", redirect: "error" });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && token && getAuthToken() === token) {
+      clearAuthToken();
+      window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+    }
     const err: any = new Error(data.error || `HTTP ${res.status}`);
     err.status = res.status;
     throw err;
