@@ -77,6 +77,8 @@ type OnlineUpdateStatus = {
 type UpdateInfo = {
   has_update: boolean;
   online_eligible?: boolean;
+  auto_eligible?: boolean;
+  review_reason?: string;
   latest: string;
   target: string;
   notes?: string;
@@ -274,14 +276,21 @@ export default function App() {
     setUpdating(true);
     setUpdateMessage("");
     try {
-      if (request) {
-        await api("/api/system/update", { method: "POST", signal: AbortSignal.timeout(8000) });
-        if (target) sessionStorage.setItem(updateTargetKey, target);
+      if (request && target) {
+        setUpdateMessage("正在准备升级并备份数据，耗时取决于数据大小…");
+        await api("/api/system/update", {
+          method: "POST",
+          body: JSON.stringify({ version: target, confirmed: true }),
+          signal: AbortSignal.timeout(30 * 60 * 1000),
+        });
+        sessionStorage.setItem(updateTargetKey, target);
         setUpdateMessage(updateStatusText.pending);
       }
       await waitForUpdate(target);
     } catch (error) {
-      setUpdateMessage(`升级请求失败：${error instanceof Error ? error.message : "请求异常"}`);
+      setUpdateMessage(error instanceof DOMException && error.name === "TimeoutError"
+        ? "升级请求等待超时。备份或升级可能仍在进行，请先读取升级状态。"
+        : `升级请求失败：${error instanceof Error ? error.message : "请求异常"}`);
     } finally {
       updateInProgress.current = false;
       setUpdating(false);
@@ -1004,7 +1013,7 @@ export default function App() {
                 <div className="card">
                   <div className="card-header"><h3 className="card-title">版本检查</h3></div>
                   <p style={{ fontSize: 13, color: "var(--text-secondary)", marginTop: 0 }}>
-                    当前版本：<strong className="mono">v{onlineUpdate?.current || auth.version}</strong>。升级前请备份数据。
+                    当前版本：<strong className="mono">v{onlineUpdate?.current || auth.version}</strong>。跨版本系列升级请按发布说明手动操作。
                   </p>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 14 }}>
                     <button className="btn" disabled={updating} onClick={async () => {
@@ -1022,7 +1031,7 @@ export default function App() {
                       <button className="btn primary"
                         disabled={updating || onlineUpdate.status === "pending" || onlineUpdate.status === "running"}
                         onClick={() => {
-                          if (window.confirm(`已备份数据，确认升级至 ${updateInfo.latest}？升级时服务可能短暂中断。`)) {
+                          if (window.confirm(`确认升级至 ${updateInfo.latest}？系统会先备份配置、数据和插件。升级时服务可能短暂中断。`)) {
                             void monitorUpdate(updateInfo.latest, true);
                           }
                         }}>在线升级</button>
@@ -1043,10 +1052,17 @@ export default function App() {
                         最新版本：<strong className="mono">{updateInfo.latest || "-"}</strong> · 目标架构：<span className="mono">{updateInfo.target}</span>
                         {!updateInfo.has_update && <span className="badge ok" style={{ marginLeft: 8 }}>已是最新版本</span>}
                       </div>
+                      {updateInfo.has_update && (
+                        <p style={{ margin: "8px 0 0" }}>
+                          {updateInfo.auto_eligible ? "此版本符合自动升级条件。" : "此版本需人工确认或按发布说明升级。"}
+                          {updateInfo.review_reason && <> {updateInfo.review_reason}</>}
+                        </p>
+                      )}
                       {updateInfo.notes && <pre className="log-pre" style={{ marginTop: 8, maxHeight: 160 }}>{updateInfo.notes}</pre>}
                     </div>
                   )}
                 </div>
+                <UpdatePolicy />
               </div>
             )}
 
@@ -1469,6 +1485,90 @@ export default function App() {
       </Modal>
 
       {toastMsg && <div className="toast">{toastMsg}</div>}
+    </div>
+  );
+}
+
+type OnlineUpdatePolicy = { enabled: boolean; mode: "count" | "days"; keep: number };
+
+function UpdatePolicy() {
+  const [policy, setPolicy] = useState<OnlineUpdatePolicy | null>(null);
+  const [keep, setKeep] = useState("3");
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<{ error: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setFeedback(null);
+    void api<OnlineUpdatePolicy>("/api/system/update/policy", { signal: controller.signal }).then(result => {
+      if (controller.signal.aborted) return;
+      const value = result.keep ?? 3;
+      setPolicy({ enabled: result.enabled === true, mode: result.mode === "days" ? "days" : "count", keep: value });
+      setKeep(String(value));
+    }).catch(error => {
+      if (!controller.signal.aborted) {
+        setFeedback({ error: true, text: error instanceof Error ? error.message : "无法读取升级策略" });
+      }
+    });
+    return () => controller.abort();
+  }, [loadAttempt]);
+
+  const maxKeep = policy?.mode === "days" ? 365 : 30;
+  const save = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!policy || saving) return;
+    const value = Number(keep);
+    if (!Number.isInteger(value) || value < 1 || value > maxKeep) {
+      setFeedback({ error: true, text: `保留值须为 1 到 ${maxKeep} 的整数` });
+      return;
+    }
+    setSaving(true);
+    setFeedback(null);
+    try {
+      await api("/api/system/update/policy", {
+        method: "POST", body: JSON.stringify({ ...policy, keep: value }),
+      });
+      setPolicy({ ...policy, keep: value });
+      setKeep(String(value));
+      setFeedback({ error: false, text: "升级策略已保存" });
+    } catch (error) {
+      setFeedback({ error: true, text: error instanceof Error ? error.message : "无法保存升级策略" });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="card">
+      <div className="card-header"><h3 className="card-title">自动升级与备份保留</h3></div>
+      <p>系统每 6 小时检查一次更新。仅明确标记兼容的紧邻补丁可自动升级。其他更新会提醒管理员人工处理，跨版本系列请遵循发布说明。</p>
+      <p>每次在面板手动或自动升级前，系统都会将配置、数据和插件高压缩备份至 <code>data_dir/update-backups</code>。备份失败会中止升级，升级成功后才会清理旧备份。备份含敏感密钥，请限制访问。</p>
+      {policy ? (
+        <form onSubmit={save}>
+          <div className="field">
+            <label><input type="checkbox" checked={policy.enabled} disabled={saving}
+              onChange={e => setPolicy({ ...policy, enabled: e.target.checked })} /> 启用自动升级（默认关闭）</label>
+          </div>
+          <div className="field">
+            <label htmlFor="update-backup-mode">备份保留方式</label>
+            <select id="update-backup-mode" value={policy.mode} disabled={saving}
+              onChange={e => setPolicy({ ...policy, mode: e.target.value === "days" ? "days" : "count" })}>
+              <option value="count">按份数保留</option>
+              <option value="days">按天数保留</option>
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="update-backup-keep">保留{policy.mode === "days" ? "天数" : "份数"}（1–{maxKeep}）</label>
+            <input id="update-backup-keep" type="number" min={1} max={maxKeep} step={1} required
+              value={keep} disabled={saving} onChange={e => setKeep(e.target.value)} />
+          </div>
+          <button className="btn primary" type="submit" disabled={saving}>{saving ? "正在保存…" : "保存升级策略"}</button>
+        </form>
+      ) : feedback ? (
+        <button className="btn" type="button" onClick={() => setLoadAttempt(attempt => attempt + 1)}>重新加载</button>
+      ) : <p role="status">正在读取升级策略…</p>}
+      {feedback && <p role="status" className={feedback.error ? "security-alert" : undefined} style={{ marginTop: 8 }}>{feedback.text}</p>}
     </div>
   );
 }
