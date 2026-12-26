@@ -4,6 +4,11 @@ const AUTO_SAFE_MARKER: &str = "<!-- checkin-hub:auto-safe -->";
 
 /// Returns why a release needs human review, or `None` for an automatically safe patch.
 pub fn review_reason(current: &str, latest: &str, notes: &str) -> Option<&'static str> {
+    immediate_review_reason(current, latest, notes)
+        .or_else(|| (!has_auto_safe_marker(notes)).then_some("发布说明未明确标记兼容，需人工确认"))
+}
+
+pub fn immediate_review_reason(current: &str, latest: &str, notes: &str) -> Option<&'static str> {
     let Some((current, latest)) = release_version(current).zip(release_version(latest)) else {
         return Some("版本格式无法确认，需人工核对发布说明");
     };
@@ -15,9 +20,6 @@ pub fn review_reason(current: &str, latest: &str, notes: &str) -> Option<&'stati
     }
     if needs_migration_review(notes) {
         return Some("发布说明包含破坏性变更、迁移或不兼容提示，需人工确认");
-    }
-    if !has_auto_safe_marker(notes) {
-        return Some("发布说明未明确标记兼容，需人工确认");
     }
     None
 }

@@ -2718,22 +2718,62 @@ async fn latest_release() -> anyhow::Result<ReleaseCheck> {
     })
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AutoUpdateDecision {
+    Wait,
+    Review,
+    Queue,
+}
+
+fn auto_update_decision(release: &ReleaseCheck) -> AutoUpdateDecision {
+    if !release.has_update {
+        return AutoUpdateDecision::Wait;
+    }
+    if release.auto_eligible {
+        return AutoUpdateDecision::Queue;
+    }
+    if release.signed_assets
+        || crate::update_policy::immediate_review_reason(
+            release.current,
+            &release.latest,
+            &release.notes,
+        )
+        .is_some()
+    {
+        return AutoUpdateDecision::Review;
+    }
+    AutoUpdateDecision::Wait
+}
+
+fn apply_update_history(db: &Database, release: &mut ReleaseCheck) -> anyhow::Result<()> {
+    if !release.auto_eligible {
+        return Ok(());
+    }
+    let latest = &release.latest;
+    if db
+        .get_setting(&format!("update_attempted:{latest}"))?
+        .is_some()
+    {
+        release.auto_eligible = false;
+        release.review_reason = "此版本已有升级尝试，需要管理员确认后重试".into();
+    } else if db
+        .get_setting(&format!("update_notice:{latest}:review"))?
+        .is_some()
+    {
+        release.auto_eligible = false;
+        release.review_reason = "此版本已标记为需要管理员确认".into();
+    }
+    Ok(())
+}
+
 async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> Response {
     if let Err(e) = verify_auth(&st.db, &headers) {
         return e.into_response();
     }
     match latest_release().await {
         Ok(mut release) => {
-            if release.auto_eligible
-                && st
-                    .db
-                    .get_setting(&format!("update_notice:{}:review", release.latest))
-                    .ok()
-                    .flatten()
-                    .is_some()
-            {
-                release.auto_eligible = false;
-                release.review_reason = "此版本已标记为需要管理员确认".into();
+            if apply_update_history(&st.db, &mut release).is_err() {
+                return update_error(StatusCode::INTERNAL_SERVER_ERROR, "无法读取升级记录");
             }
             Json(release).into_response()
         }
@@ -2789,18 +2829,19 @@ async fn automatic_update_tick(st: &WebState) -> anyhow::Result<()> {
     }
 
     let release = latest_release().await?;
-    if !release.has_update || !release.signed_assets {
-        return Ok(());
-    }
     let version = &release.latest;
-    if !release.auto_eligible {
-        return notify_update_once(
-            st,
-            version,
-            "review",
-            &format!("{version} 需要管理员确认：{}", release.review_reason),
-        )
-        .await;
+    match auto_update_decision(&release) {
+        AutoUpdateDecision::Wait => return Ok(()),
+        AutoUpdateDecision::Review => {
+            return notify_update_once(
+                st,
+                version,
+                "review",
+                &format!("{version} 需要管理员确认：{}", release.review_reason),
+            )
+            .await;
+        }
+        AutoUpdateDecision::Queue => (),
     }
     let attempt = format!("update_attempted:{version}");
     if st.db.get_setting(&attempt)?.is_some()
@@ -2846,6 +2887,35 @@ pub async fn check_automatic_updates(st: WebState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_for_assets_only_on_an_adjacent_patch_without_explicit_risk() {
+        let mut release = ReleaseCheck {
+            current: "0.3.9",
+            latest: "v0.3.10".into(),
+            has_update: true,
+            online_eligible: false,
+            auto_eligible: false,
+            signed_assets: false,
+            review_reason: String::new(),
+            target: "x86_64-unknown-linux-musl",
+            asset_url: None,
+            notes: "Regular fixes".into(),
+        };
+        assert_eq!(auto_update_decision(&release), AutoUpdateDecision::Wait);
+        release.notes = "Requires manual migration".into();
+        assert_eq!(auto_update_decision(&release), AutoUpdateDecision::Review);
+        release.notes.clear();
+        for latest in ["v0.3.11", "v0.4.0"] {
+            release.latest = latest.into();
+            assert_eq!(auto_update_decision(&release), AutoUpdateDecision::Review);
+        }
+        release.latest = "v0.3.10".into();
+        release.signed_assets = true;
+        assert_eq!(auto_update_decision(&release), AutoUpdateDecision::Review);
+        release.auto_eligible = true;
+        assert_eq!(auto_update_decision(&release), AutoUpdateDecision::Queue);
+    }
 
     #[test]
     fn login_lock_expires_without_extension_and_resets_failed_attempts() {
