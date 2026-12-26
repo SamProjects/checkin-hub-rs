@@ -365,16 +365,16 @@ mod tests {
     use flate2::read::GzDecoder;
 
     struct Fixture {
+        _db: Connection,
         root: Staging,
         config: PathBuf,
         data: PathBuf,
         plugins: PathBuf,
-        _db: Connection,
     }
 
     impl Fixture {
         fn new() -> Result<Self> {
-            let root = Staging(std::env::temp_dir().join(format!(
+            let root = Staging(std::env::temp_dir().canonicalize()?.join(format!(
                 "checkin-backup-test-{:032x}",
                 rand::random::<u128>()
             )));
@@ -421,6 +421,7 @@ mod tests {
         tar::Archive::new(GzDecoder::new(File::open(latest)?)).unpack(&extracted)?;
         assert_eq!(fs::read(extracted.join("config.toml"))?, b"[global]\n");
         assert_eq!(fs::read(extracted.join("data/vault.key"))?, b"key");
+        assert_eq!(fs::read(extracted.join("data").join(SECRETS))?, [42; 32]);
         assert!(extracted.join("plugins/scripts/task.js").is_file());
         assert!(!extracted.join("data/update-backups").exists());
         assert!(!extracted.join("data/checkin.db-wal").exists());
