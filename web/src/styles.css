@@ -622,9 +622,29 @@ pre.log-pre {
   margin-top: 32px;
 }
 
+.project-link,
 .project-footer a {
   color: light-dark(#1d4ed8, #93c5fd);
   text-underline-offset: 3px;
+}
+
+.project-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  font-size: 13px;
+  font-weight: 650;
+  text-decoration: underline;
+}
+
+.auth-project-link {
+  margin-bottom: 8px;
+}
+
+.project-footer a {
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .cron-preview {

@@ -5,6 +5,7 @@ import {
   Rss,
   KeyRound,
   FileCode2,
+  Github,
   ScrollText,
   Settings,
   LogOut,
@@ -93,6 +94,8 @@ const updateStatusText: Record<OnlineUpdateStatus["status"], string> = {
   failed: "升级失败，请查看系统日志",
   rollback: "升级失败，已回滚，请查看系统日志",
 };
+
+const projectUrl = "https://github.com/SamProjects/checkin-hub-rs";
 
 const updateTargetKey = "checkin_hub_update_target";
 
@@ -474,6 +477,9 @@ export default function App() {
       <div className="auth-shell">
         <div className="auth-card">
           <div className="auth-logo"><Zap size={22} /></div>
+          <a className="project-link auth-project-link" href={projectUrl}>
+            <Github size={15} aria-hidden="true" /> GitHub 开源项目
+          </a>
           <h1>{auth.initialized ? "管理员登录" : "初始化管理员账号"}</h1>
           <p>{auth.initialized ? "登录 checkin-hub-rs 管理签到任务与环境变量" : "首次启动请设置管理员密码（至少 6 位）以保护 Cookie 与配置安全"}</p>
           <form onSubmit={handleAuthSubmit}>
@@ -682,6 +688,9 @@ export default function App() {
           <div>
             <div className="brand-name">checkin-hub-rs</div>
             <div className="brand-ver">v{auth.version} · Rust</div>
+            <a className="project-link" href={projectUrl}>
+              <Github size={14} aria-hidden="true" /> GitHub 开源项目
+            </a>
           </div>
         </div>
         <nav className="nav-list">
@@ -1780,7 +1789,7 @@ function ProjectFooter() {
     <footer className="project-footer">
       <span>© 2026 SamProjects</span>
       <span aria-hidden="true">·</span>
-      <a href="https://github.com/SamProjects/checkin-hub-rs">checkin-hub-rs</a>
+      <a href={projectUrl}>{projectUrl}</a>
     </footer>
   );
 }
