@@ -1097,24 +1097,27 @@ export default function App() {
             )}
 
             {settingTab === "security" && (
-              <div className="card" style={{ maxWidth: 420 }}>
-                <div className="card-header"><h3 className="card-title">修改管理员用户名与密码</h3></div>
-                <form onSubmit={async e => {
-                  e.preventDefault();
-                  try {
-                    const remember = hasRememberedLogin();
-                    const r = await api("/api/auth/password", { method: "POST", body: JSON.stringify(pwdForm) });
-                    storeAuthToken(r.token, remember);
-                    setAuth(a => a ? { ...a, username: r.username } : null);
-                    setPwdForm(f => ({ ...f, password: "" }));
-                    toast("已更新");
-                  } catch (err: any) { toast(err.message); }
-                }}>
-                  <div className="field"><label>新用户名</label><input type="text" value={pwdForm.username} onChange={e => setPwdForm(f => ({ ...f, username: e.target.value }))} required /></div>
-                  <div className="field"><label>新密码 (至少 6 位)</label><input type="password" value={pwdForm.password} onChange={e => setPwdForm(f => ({ ...f, password: e.target.value }))} minLength={6} required /></div>
-                  <button type="submit" className="btn primary">保存修改</button>
-                </form>
-              </div>
+              <>
+                <div className="card" style={{ maxWidth: 420 }}>
+                  <div className="card-header"><h3 className="card-title">修改管理员用户名与密码</h3></div>
+                  <form onSubmit={async e => {
+                    e.preventDefault();
+                    try {
+                      const remember = hasRememberedLogin();
+                      const r = await api("/api/auth/password", { method: "POST", body: JSON.stringify(pwdForm) });
+                      storeAuthToken(r.token, remember);
+                      setAuth(a => a ? { ...a, username: r.username } : null);
+                      setPwdForm(f => ({ ...f, password: "" }));
+                      toast("已更新");
+                    } catch (err: any) { toast(err.message); }
+                  }}>
+                    <div className="field"><label>新用户名</label><input type="text" value={pwdForm.username} onChange={e => setPwdForm(f => ({ ...f, username: e.target.value }))} required /></div>
+                    <div className="field"><label>新密码 (至少 6 位)</label><input type="password" value={pwdForm.password} onChange={e => setPwdForm(f => ({ ...f, password: e.target.value }))} minLength={6} required /></div>
+                    <button type="submit" className="btn primary">保存修改</button>
+                  </form>
+                </div>
+                <LoginAlerts />
+              </>
             )}
 
             {settingTab === "loginlogs" && (
@@ -1461,6 +1464,83 @@ export default function App() {
       </Modal>
 
       {toastMsg && <div className="toast">{toastMsg}</div>}
+    </div>
+  );
+}
+
+type LoginAlertSettings = { success: boolean; failure: boolean; threshold: number };
+
+function LoginAlerts() {
+  const [alerts, setAlerts] = useState<LoginAlertSettings | null>(null);
+  const [threshold, setThreshold] = useState("5");
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<{ error: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setFeedback(null);
+    void api<LoginAlertSettings>("/api/auth/alerts", { signal: controller.signal }).then(result => {
+      if (controller.signal.aborted) return;
+      const value = result.threshold ?? 5;
+      setAlerts({ success: result.success === true, failure: result.failure === true, threshold: value });
+      setThreshold(String(value));
+    }).catch(error => {
+      if (!controller.signal.aborted) {
+        setFeedback({ error: true, text: error instanceof Error ? error.message : "无法读取登录提醒设置" });
+      }
+    });
+    return () => controller.abort();
+  }, [loadAttempt]);
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!alerts || saving) return;
+    const value = Number(threshold);
+    if (!Number.isInteger(value) || value < 1 || value > 100) {
+      setFeedback({ error: true, text: "失败阈值须为 1 到 100 的整数" });
+      return;
+    }
+    setSaving(true);
+    setFeedback(null);
+    try {
+      await api("/api/auth/alerts", {
+        method: "POST", body: JSON.stringify({ ...alerts, threshold: value }),
+      });
+      setAlerts({ ...alerts, threshold: value });
+      setThreshold(String(value));
+      setFeedback({ error: false, text: "登录提醒已保存" });
+    } catch (error) {
+      setFeedback({ error: true, text: error instanceof Error ? error.message : "无法保存登录提醒设置" });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="card" style={{ maxWidth: 520, marginTop: 16 }}>
+      <div className="card-header"><h3 className="card-title">登录提醒</h3></div>
+      <p>通过已启用的通知渠道发送提醒。成功和连续失败提醒默认关闭。</p>
+      {alerts ? (
+        <form onSubmit={save}>
+          <div className="field">
+            <label><input type="checkbox" checked={alerts.success} disabled={saving}
+              onChange={e => setAlerts({ ...alerts, success: e.target.checked })} /> 登录成功时通知</label>
+            <label><input type="checkbox" checked={alerts.failure} disabled={saving}
+              onChange={e => setAlerts({ ...alerts, failure: e.target.checked })} /> 连续登录失败达到阈值时通知</label>
+          </div>
+          <div className="field">
+            <label htmlFor="login-alert-threshold">连续失败阈值</label>
+            <input id="login-alert-threshold" type="number" min={1} max={100} step={1} required
+              value={threshold} disabled={saving} onChange={e => setThreshold(e.target.value)} />
+            <small>按服务接收到连接的 TCP IP 统计。10 分钟内连续失败达到阈值时通知一次，登录成功后清零。</small>
+          </div>
+          <button className="btn primary" type="submit" disabled={saving}>{saving ? "正在保存…" : "保存登录提醒"}</button>
+        </form>
+      ) : feedback ? (
+        <button className="btn" type="button" onClick={() => setLoadAttempt(attempt => attempt + 1)}>重新加载</button>
+      ) : <p role="status">正在读取登录提醒设置…</p>}
+      {feedback && <p role="status" className={feedback.error ? "security-alert" : undefined} style={{ marginTop: 8 }}>{feedback.text}</p>}
     </div>
   );
 }
