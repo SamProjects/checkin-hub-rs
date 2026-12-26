@@ -84,6 +84,8 @@ enum Commands {
     /// Back up existing data before a managed reinstallation
     #[command(hide = true)]
     BackupBeforeInstall,
+    /// Display the full MIT-No-Claude 2.0 license
+    License,
     /// Generate a cloud backup encryption identity and print its public recipient
     BackupKeygen { key: PathBuf },
     /// Decrypt an encrypted backup into a tar.gz archive
@@ -180,6 +182,10 @@ fn main() -> Result<()> {
         .command
         .take()
         .ok_or_else(|| anyhow!("a subcommand is required"))?;
+    if matches!(command, Commands::License) {
+        print!("{}", include_str!("../LICENSE"));
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     privilege::apply(cli.run_as.as_deref())?;
     tokio::runtime::Builder::new_current_thread()
@@ -219,6 +225,7 @@ async fn run(cli: Cli, command: Commands) -> Result<()> {
             println!("已创建升级前备份：{}", archive.display());
             Ok(())
         }).await?,
+        Commands::License => unreachable!("handled before runtime initialization"),
         Commands::Init => {
             if cli.config.exists() {
                 return Err(anyhow!(

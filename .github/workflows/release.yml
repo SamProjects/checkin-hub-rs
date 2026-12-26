@@ -97,7 +97,7 @@ jobs:
               exit 1
             fi
           fi
-          cp config.example.toml README.md dist/
+          cp config.example.toml README.md LICENSE dist/
           cp -r plugins dist/
           mkdir -p dist/docs
           cp docs/cloud-backup.md dist/docs/
@@ -121,7 +121,7 @@ jobs:
         run: |
           mkdir -p dist
           cp target/${{ matrix.target }}/release/checkin-hub-rs.exe dist/
-          cp config.example.toml README.md dist/
+          cp config.example.toml README.md LICENSE dist/
           cp -r plugins dist/
           mkdir -p dist/docs
           cp docs/cloud-backup.md dist/docs/

@@ -157,6 +157,7 @@ async fn reject_cross_origin_api_requests(request: Request, next: Next) -> Respo
 
 pub fn build_router(state: WebState) -> Router {
     Router::new()
+        .route("/LICENSE", get(|| async { include_str!("../LICENSE") }))
         // Auth endpoints
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/setup", post(auth_setup))

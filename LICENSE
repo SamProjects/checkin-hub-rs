@@ -1,21 +1,507 @@
-MIT License
+# MIT-No-Claude License (MNC-2.0)
 
-Copyright (c) 2026 SamProjects
+**Version:** 2.0 (Draft Specification)
+**License Identifier:** `LicenseRef-MIT-No-Claude-2.0`
+**License Type:** MIT-Derived Restricted AI Usage License
+**Status:** Draft specification for legal review
+**Effective Date:** Upon publication by the Copyright Holder
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+**Copyright (c) 2026 SamProjects**
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+## Preamble
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+This License is a source-available license. It is **not** an open source license approved by the Open Source Initiative, it does not meet the Open Source Definition, and it must not be described as open source or OSI-approved. The phrase "MIT-Derived" describes the permissive licensing structure on which this License is based. This License is not the MIT License, and it is not affiliated with, endorsed by, or sponsored by the Massachusetts Institute of Technology, the Open Source Initiative, Anthropic PBC, or any other person.
+
+The License permits broad use, modification, commercial exploitation, and redistribution of the Software, subject to one principal condition: **no Use with Claude is permitted without the prior express Written Authorization of the Copyright Holder.** The restriction applies to every Claude product, model, API, client, agent, and third-party integration, and it applies regardless of the channel through which Claude is accessed. Use with other AI systems is permitted, subject to the other terms of this License.
+
+This License is a use-restricted license, not a non-compete restriction. It does not prohibit competition with the Copyright Holder or with Anthropic, the development of other AI systems, or the use of the Software with any AI system that is not Claude. It applies only to the rights that the Copyright Holder is legally entitled to license or restrict. Third-Party Components remain subject to their own licenses and notices.
+
+This version is a draft specification for public review and legal review. It is not legal advice, and it has not been reviewed by counsel for any particular jurisdiction or project. The Copyright Holder should obtain advice from qualified counsel before relying on this text for a commercial project.
+
+## 1. Definitions
+
+### 1.1 Software
+
+"Software" means the source code, object code, binaries, documentation, configuration files, model weights, datasets, benchmarks, prompts, evaluation materials, research materials, and other materials distributed by the Copyright Holder under this License, together with all copies, modifications, and Derivative Works of those materials. "Software" includes a Substantial Portion of the Software.
+
+### 1.2 Substantial Portion
+
+"Substantial Portion" means any portion of the Software that is not de minimis, taking into account the quantity, quality, and expressive content of the portion and its relationship to the Software as a whole. A single function, file, module, dataset, benchmark, or model may be a Substantial Portion where it represents meaningful original expression or a meaningful part of the Software's value.
+
+### 1.3 Claude
+
+"Claude" means:
+
+(a) any artificial intelligence model, model family, product, service, application, API, agent, system, or tool developed, operated, distributed, made available, or commercially offered by Anthropic PBC or any Affiliate of Anthropic PBC under the Claude name or Claude branding, including Claude-branded conversational products, Claude model families and their derivatives, Anthropic Claude APIs and developer services, and Claude desktop, web, mobile, command-line, IDE, and browser applications;
+
+(b) any third-party application, integration, plugin, agent, gateway, proxy, wrapper, or service that invokes, routes requests to, or provides access to a model, product, service, or system described in paragraph (a), to the extent of that invocation; and
+
+(c) any hosted, self-hosted, embedded, local, or otherwise deployed instance of a model, product, service, or system described in paragraph (a) or a product described in paragraph (b).
+
+A change in product name, brand, user interface, hosting provider, distribution mechanism, business model, or delivery channel does not, by itself, remove a service from this definition if the service continues to use a Claude model. "Claude" also includes internal, preview, experimental, unreleased, or successor models and services that Anthropic PBC or an Affiliate designates as part of the Claude family.
+
+### 1.4 Anthropic
+
+"Anthropic" means Anthropic PBC, together with its successors and assigns.
+
+### 1.5 Affiliate
+
+"Affiliate" means, with respect to an entity, any other entity that directly or indirectly controls, is controlled by, or is under common control with that entity. "Control" means (a) ownership of more than fifty percent (50%) of the voting interests of an entity, or (b) the direct or indirect power to direct or materially influence the management, policies, or operations of an entity, whether through ownership, contract, or otherwise.
+
+### 1.6 Use with Claude
+
+"Use with Claude" means any direct or indirect access to, submission to, processing by, or other use of the Software with Claude. It includes:
+
+(a) uploading, submitting, transmitting, pasting, indexing, retrieving, processing, analyzing, executing, debugging, explaining, summarizing, rewriting, translating, or modifying the Software through Claude;
+
+(b) training, pre-training, post-training, fine-tuning, reinforcement learning, distillation, evaluation, benchmarking, embedding, or synthetic-data generation involving the Software or any Derivative Work;
+
+(c) using Claude to write, generate, complete, refactor, optimize, test, document, or otherwise create any code, documentation, dataset, benchmark, model, model weights, or other material based on or derived from the Software;
+
+(d) integrating the Software into any application, agent, pipeline, workflow, tool, plugin, or automated process that uses Claude to process the Software;
+
+(e) permitting, authorizing, procuring, facilitating, or knowingly enabling any person or Claude to do any of the acts described in paragraphs (a) through (d); and
+
+(f) obtaining the benefit of any of the acts described in paragraphs (a) through (e) through an intermediary, affiliate, agent, contractor, or third-party service.
+
+A Licensee uses the Software with Claude when the Licensee knows or reasonably should know that Claude is involved, even if Claude is not identified in the user interface, product documentation, marketing, or contractual chain. Use of a third-party service that invokes Claude is Use with Claude as to that invocation. Use of the Software with an AI system that is not Claude is not Use with Claude.
+
+### 1.7 Licensee
+
+"Licensee" means any individual or legal entity that obtains a copy of the Software or exercises any right under this License. A Licensee accepts this License by using, copying, modifying, merging, publishing, distributing, sublicensing, or selling the Software, or by otherwise exercising a right granted in Section 2.
+
+### 1.8 Copyright Holder
+
+"Copyright Holder" means the person or entity identified in the copyright notice above and any other copyright owner of the Software, together with their successors and assigns. Where the Software contains contributions from multiple copyright holders, "Copyright Holder" means the applicable owner with respect to the rights in question.
+
+### 1.9 Written Authorization
+
+"Written Authorization" means a written instrument issued by the Copyright Holder that (a) is signed or otherwise authenticated by the Copyright Holder, (b) expressly identifies this License, (c) identifies the Software and the Claude product, model, API, client, integration, or service covered, (d) identifies the permitted activities, and (e) states any duration, conditions, or limitations. A Written Authorization is an exception under Section 8 and does not amend this License.
+
+### 1.10 Derivative Work
+
+"Derivative Work" means any software, source code, object code, documentation, dataset, benchmark, model, model weights, configuration, prompt, translation, adaptation, or other material that is derived from, based on, trained on, fine-tuned on, distilled from, evaluated on, benchmarked on, or generated from the Software or any Derivative Work, in whole or in part, whether or not it would constitute a derivative work under applicable copyright law.
+
+### 1.11 Redistribute
+
+"Redistribute" means to sell, resell, license, sublicense, distribute, provide, publish, host, or otherwise transfer a copy of the Software or any Derivative Work to another person or entity. "Redistribution" has a corresponding meaning.
+
+### 1.12 Third-Party Components
+
+"Third-Party Components" means software, documentation, data, model weights, or other materials included in or distributed with the Software that are owned by a person or entity other than the Copyright Holder and are subject to a separate license. Third-Party Components are not licensed under this License except to the extent the Copyright Holder has authority to include them.
+
+### 1.13 Other AI System
+
+"Other AI System" means an artificial intelligence model, product, service, application, API, agent, or system that is not Claude with respect to the relevant processing. A mixed tool that can invoke Claude and other AI systems is an Other AI System only for processing that does not invoke Claude.
+
+## 2. Grant of Rights
+
+### 2.1 Grant
+
+Subject to the terms and restrictions of this License, the Copyright Holder grants to each Licensee a worldwide, non-exclusive, royalty-free, irrevocable (except as provided in Section 10) license to:
+
+(a) use, reproduce, and store the Software;
+
+(b) modify, adapt, translate, and prepare Derivative Works of the Software;
+
+(c) merge the Software with other software or materials;
+
+(d) publish, distribute, and Redistribute copies of the Software and Derivative Works;
+
+(e) sublicense the rights granted in this Section 2.1 to recipients that accept this License, subject to Section 5 and Section 6; and
+
+(f) sell and otherwise commercially exploit the Software and Derivative Works.
+
+### 2.2 Conditions
+
+All rights granted under this License are expressly subject to Section 3 (Strict Prohibition on Use with Claude), Section 5 (Redistribution Requirements), Section 6 (Derivative Works), and the other terms of this License.
+
+### 2.3 Scope
+
+This License applies only to the Software and to the rights that the Copyright Holder is legally entitled to license. It does not grant rights in Third-Party Components beyond those contained in their own licenses, and it does not grant rights in any trademark, service mark, trade name, logo, patent, or other intellectual property except as expressly stated in this License.
+
+### 2.4 No Express Patent License
+
+This License does not grant an express patent license. Nothing in this License is a waiver of any patent right or defense available to the Copyright Holder or any contributor, including any patent right or defense against a party that Uses the Software with Claude.
+
+### 2.5 No Trademark License
+
+This License grants no right to use any trade name, trademark, service mark, logo, or product name, except for nominative references to "Anthropic," "Claude," "MIT," or "Open Source Initiative" made to describe this License, identify the restricted AI service, or identify the legal status of this License. No Licensee may use any such mark in a way that suggests endorsement, sponsorship, or affiliation.
+
+### 2.6 Acceptance
+
+A person or entity that uses, copies, modifies, merges, publishes, distributes, sublicenses, or sells the Software accepts this License. Acceptance is not required for the restrictions in Section 3 to apply to a party that Uses the Software with Claude without a Written Authorization; those restrictions limit the scope of the permission granted by the Copyright Holder.
+
+### 2.7 No Rights for Claude Use
+
+Claude is not a Licensee and receives no rights under this License. Nothing in this License grants any right, license, or permission to any Claude product, model, API, or service, or to any person acting on its behalf. Except as expressly provided in a Written Authorization issued under Section 8, no person may Use the Software with Claude.
+
+## 3. Strict Prohibition on Use with Claude
+
+### 3.1 General Prohibition
+
+Unless expressly authorized in advance in a Written Authorization issued by the Copyright Holder, no Licensee shall Use the Software with Claude, and no Licensee shall permit, authorize, procure, facilitate, or knowingly enable any other person or Claude to Use the Software with Claude. This prohibition applies whether the act is direct or indirect, whether it occurs through an official Anthropic product or a third-party integration, and whether the act is for personal, educational, research, internal, or commercial purposes.
+
+### 3.2 Prohibited Activities
+
+Without limiting Section 3.1, the following activities are prohibited without a Written Authorization:
+
+(a) uploading, submitting, pasting, transmitting, or providing the Software or a Substantial Portion of it to Claude;
+
+(b) providing source code, object code, binaries, documentation, configuration, datasets, model weights, prompts, or other project materials to Claude for analysis, debugging, explanation, modification, translation, optimization, testing, or generation;
+
+(c) using Claude to write, rewrite, refactor, translate, optimize, test, document, or generate any code, documentation, dataset, benchmark, model, model weights, or other material based on or derived from the Software;
+
+(d) integrating the Software into any application, agent, pipeline, workflow, tool, plugin, or automated process that uses Claude to process the Software;
+
+(e) using Claude APIs, hosted endpoints, developer services, desktop clients, web applications, mobile applications, command-line tools, IDE extensions, browser extensions, agents, or other Claude interfaces to perform any act described in this Section 3;
+
+(f) providing the Software to a third-party service for the purpose of having that service process the Software through Claude;
+
+(g) using Claude to generate embeddings, vector indexes, training data, synthetic data, test cases, benchmarks, or evaluation materials involving the Software;
+
+(h) knowingly arranging, procuring, or using indirect access to Claude for the purpose of avoiding this License; and
+
+(i) causing, directing, authorizing, or knowingly permitting another person to do any of the acts described in paragraphs (a) through (h).
+
+The acts listed in this Section 3.2 are examples and do not limit the general prohibition in Section 3.1.
+
+### 3.3 All Claude Products and Channels Covered
+
+The prohibition in Section 3.1 applies regardless of whether Claude is accessed through:
+
+(a) an official Anthropic product, application, or service;
+
+(b) an API, developer platform, or hosted endpoint;
+
+(c) a third-party application, integration, plugin, agent, gateway, proxy, or wrapper;
+
+(d) an intermediary, reseller, or integration provider;
+
+(e) a locally hosted, self-hosted, embedded, remotely hosted, or cloud environment;
+
+(f) an automated agent, IDE extension, browser extension, command-line tool, or other software interface; or
+
+(g) an enterprise, team, personal, free, paid, preview, or research account.
+
+It applies whether Claude is branded, unbranded, bundled, white-labeled, or accessed through an interface that does not display the Claude name, if the Licensee knows or reasonably should know that Claude is involved. The prohibition is not limited by any permission, plan, seat, or agreement between the Licensee and Anthropic or a third party.
+
+### 3.4 Third-Party Integrations and Tools
+
+A Licensee that uses a third-party tool, service, or platform to process the Software must determine whether that tool, service, or platform uses Claude. If it does, the Licensee's use is Use with Claude and is prohibited without a Written Authorization. The absence of Claude branding, the presence of other AI models in the product, or a provider's statement that it is "AI-agnostic" does not avoid this Section where Claude is in fact invoked for the processing.
+
+### 3.5 No Implied Permission
+
+The availability of the Software in a public repository, package registry, website, download mirror, documentation site, or container image does not constitute permission to Use the Software with Claude. No public statement, silence, failure to object, prior permissive practice, general statement about open development, or availability of an API or developer account constitutes a Written Authorization or an implied permission to Use the Software with Claude.
+
+### 3.6 Licensee Responsibility
+
+Each Licensee is responsible for (a) determining whether a tool, service, or workflow that it uses to process the Software invokes Claude, and (b) ensuring that its officers, employees, contractors, agents, and service providers do not Use the Software with Claude without a Written Authorization. A Licensee may not delegate its responsibility under this Section to a third party.
+
+### 3.7 No Authorization by Third Parties
+
+No Licensee, distributor, reseller, integrator, service provider, or other third party may grant permission to Use the Software with Claude. Only the Copyright Holder may issue a Written Authorization under Section 8.
+
+## 4. Other AI Systems
+
+### 4.1 Permission
+
+This License does not prohibit Use of the Software with an AI system that is not Claude. A Licensee may use the Software with any other AI system, including a general-purpose AI coding assistant, a local model, a hosted service, an agent, or a development tool, provided that the use complies with this License and applicable law.
+
+### 4.2 Mixed Systems
+
+A tool, service, or platform that can invoke Claude and other AI systems is an Other AI System only for the part of the use that does not invoke Claude. Any processing of the Software by Claude is governed by Section 3 and is prohibited without a Written Authorization, even if the same tool also offers non-Claude models.
+
+### 4.3 Outputs
+
+Outputs generated by an Other AI System may be used, modified, and distributed, subject to this License's requirements for Derivative Works and to any third-party terms. Such outputs are not exempt from this License merely because an AI system generated them. The prohibition in Section 3 applies to outputs generated by Claude.
+
+### 4.4 Third-Party Terms
+
+Nothing in this License grants rights under the terms of Anthropic, any AI provider, or any other third party. Licensees remain responsible for complying with applicable third-party terms, laws, and contractual obligations. A conflict between this License and a third-party term does not authorize Use with Claude.
+
+### 4.5 No Endorsement
+
+This License does not constitute an endorsement, sponsorship, or approval by any AI provider. References to Claude are nominative and are used to identify the restricted service.
+
+## 5. Redistribution Requirements
+
+### 5.1 Conditions
+
+Any Redistribution of the Software, in source or binary form, whether modified or unmodified, must:
+
+(a) retain the original copyright notice;
+
+(b) include a complete copy of this License, including Section 3 and Section 8;
+
+(c) preserve all applicable disclaimer, attribution, and notice provisions;
+
+(d) clearly identify any substantial modifications made to the Software, in a manner that is reasonably prominent and accurate;
+
+(e) inform recipients that the Software is subject to this License and that Use with Claude is prohibited without a Written Authorization; and
+
+(f) provide recipients with a copy of, or a working link to, this License.
+
+### 5.2 No Removal or Misrepresentation
+
+No Licensee may remove, obscure, alter, or misrepresent any copyright notice, license notice, attribution notice, disclaimer, or restriction contained in the Software or any Derivative Work, except to add the Licensee's own copyright notice for its modifications. A Licensee may not describe the Software as "MIT licensed," "open source," "OSI-approved," or "unrestricted" in a way that is false or misleading.
+
+### 5.3 Additional Terms
+
+A Licensee may offer its own original contributions under additional terms, but those terms may not (a) restrict any right granted to a recipient under this License with respect to the Software, (b) authorize Use with Claude in the absence of a Written Authorization, (c) remove or alter the prohibition in Section 3, or (d) impose any term on the Software that conflicts with this License. Any attempt to do so is void to the extent permitted by law.
+
+### 5.4 Public Distribution
+
+Merely publishing the Software in a public repository, package registry, website, or download mirror is permitted if the Redistribution complies with this Section 5. Public availability does not grant permission to Use the Software with Claude, and a recipient's ability to access the Software does not establish a Written Authorization.
+
+### 5.5 Third-Party Components
+
+A Licensee must comply with the license terms and notices applicable to any Third-Party Components. This License does not impose obligations on a Third-Party Component beyond the rights of the Copyright Holder. Where a Third-Party Component's license conflicts with this License with respect to that component, the Third-Party Component's license governs that component.
+
+## 6. Derivative Works
+
+### 6.1 Modification
+
+Licensees may modify, adapt, translate, optimize, document, and create Derivative Works of the Software. A Derivative Work may have its own name, version, and additional documentation.
+
+### 6.2 Distribution of Derivative Works
+
+Any distribution of a Derivative Work must comply with Section 3, Section 5, and this Section 6. The Derivative Work remains subject to this License with respect to the Software and any material derived from it. A Licensee may not relicense the Software itself, or any portion of it that remains protected by the Copyright Holder's rights, under terms inconsistent with this License.
+
+### 6.3 Preservation of Restrictions
+
+A Derivative Work may not purport to eliminate, waive, or supersede the license obligations applicable to the Software. Any additional documentation, license, or notice must preserve the restrictions in Section 3 and must not mislead recipients about the license status.
+
+### 6.4 Original Contributions
+
+A Licensee may identify and license its own original contributions under additional terms, provided that those contributions are separable from the Software and the additional terms do not violate Section 5.3, Section 6.3, or Section 8. The combined work must continue to be accompanied by this License for the Software and Derivative Works covered by it.
+
+### 6.5 AI-Generated Materials
+
+A Derivative Work, dataset, benchmark, model, model weights, documentation, or other material generated by an Other AI System from the Software is subject to this License to the extent it is based on or derived from the Software. The use of Claude to generate any such material is prohibited without a Written Authorization.
+
+### 6.6 Naming and Attribution
+
+A Licensee may use its own name, version, and documentation for a Derivative Work, provided that it does not misrepresent the origin of the Software, the identity of the Copyright Holder, or the license status of the Software. A Licensee may not use the name "Claude," "Anthropic," "MIT," or "Open Source Initiative" in a way that suggests endorsement or affiliation.
+
+## 7. Commercial Use
+
+### 7.1 Commercial Use Permitted
+
+Commercial use is permitted. A Licensee may sell, license, distribute, host, or otherwise commercially exploit the Software and Derivative Works, subject to this License.
+
+### 7.2 No Exemption
+
+Commercial use does not create any exemption from Section 3. A Licensee that operates a commercial product, service, or internal development environment remains fully subject to the prohibition on Use with Claude without a Written Authorization.
+
+### 7.3 Paid Services
+
+A Licensee may charge fees for services, support, hosting, integration, customization, or training relating to the Software, provided that the use does not violate Section 3. No royalty, revenue share, or other fee is owed to the Copyright Holder under this License.
+
+### 7.4 Authorized Commercial Claude Use
+
+Commercial Use with Claude requires a separate Written Authorization under Section 8. A commercial license, subscription, or enterprise agreement with Anthropic does not constitute a Written Authorization under this License.
+
+## 8. Exceptions and Written Authorization
+
+### 8.1 Authority to Grant
+
+Only the Copyright Holder may grant an exception to Section 3. An exception must be a Written Authorization and must satisfy this Section 8. An exception is a limited waiver of Section 3 with respect to the identified Software, Claude product, and activities, and is not an amendment to this License.
+
+### 8.2 Requirements
+
+A valid Written Authorization must:
+
+(a) be in writing and signed or otherwise authenticated by the Copyright Holder;
+
+(b) expressly identify this License and the Software, including the version, release, or source repository;
+
+(c) identify the Claude product, model, API, client, third-party integration, or service that is authorized;
+
+(d) describe the permitted activities with reasonable specificity;
+
+(e) identify the person or entity authorized to rely on it;
+
+(f) state the duration of the authorization, if any, and whether it is revocable;
+
+(g) state any additional conditions, limitations, confidentiality obligations, or reporting requirements; and
+
+(h) be delivered to the authorized person or entity or published by the Copyright Holder as a public exception.
+
+### 8.3 No Authority to Sublicense
+
+No Licensee, distributor, reseller, integrator, service provider, or other third party may grant an exception, sublicense, or other permission to Use the Software with Claude. A sublicense under Section 2.1(e) does not include any authority to grant a Written Authorization.
+
+### 8.4 Requests Are Not Authorization
+
+A request for an exception, an inquiry about an exception, a statement that a request is under consideration, a meeting, a negotiation, or the absence of a response is not a Written Authorization. No use may begin before the Copyright Holder issues a Written Authorization covering that use.
+
+### 8.5 Scope of an Exception
+
+An exception applies only to the person or entity named in the Written Authorization and only to the Software, Claude product, and activities identified in it. A public exception may be relied upon by any person or entity that complies with its terms. Unless the Written Authorization expressly says otherwise, an exception is not transferable, is not sublicensable, and does not apply to affiliates, contractors, customers, or successors of the named person or entity.
+
+### 8.6 Revocation and Expiration
+
+A Written Authorization may be revoked only as expressly provided in the authorization or by applicable law. If the authorized person or entity fails to comply with a condition, the authorization terminates to the extent provided in the authorization or by law. Expiration or revocation of an authorization does not retroactively validate any use that occurred outside its scope.
+
+### 8.7 No Implied Exception
+
+No oral statement, silence, failure to respond, public availability of the Software, general statement about open development, license file, README, FAQ, issue tracker response, or course of dealing constitutes an exception. An exception must be express and in writing.
+
+### 8.8 Register
+
+The Copyright Holder may maintain a public or private register of Written Authorizations. A register is illustrative and does not itself create, expand, or extend an authorization. The absence of an entry in a register does not invalidate a Written Authorization issued by the Copyright Holder.
+
+### 8.9 No Waiver of Other Terms
+
+An exception under this Section 8 does not waive any term of this License other than Section 3 to the extent expressly stated. All other obligations, including the requirements of Section 5 and Section 6, continue to apply.
+
+## 9. No Circumvention
+
+### 9.1 Prohibited Circumvention
+
+No Licensee shall knowingly use, procure, or participate in any intermediary, account-sharing arrangement, automated system, relay, proxy, wrapper, anonymization service, multiple-account scheme, misrepresentation of identity, or other mechanism for the purpose of circumventing Section 3. This includes using another person or entity to submit the Software to Claude, splitting the Software into smaller parts to avoid detection, or using a service that invokes Claude while representing that it does not.
+
+### 9.2 Ordinary Interoperability
+
+This Section does not prohibit ordinary interoperability, integration with unrelated services, or the use of tools that do not invoke Claude, provided that no prohibited processing of the Software by Claude occurs.
+
+### 9.3 Security Research
+
+This Section does not prohibit good-faith security research, vulnerability testing, or academic analysis that does not Use the Software with Claude. A Licensee that intends to involve Claude in security research must obtain a Written Authorization under Section 8.
+
+### 9.4 No Duty to Monitor
+
+The Copyright Holder is not required to monitor, detect, or investigate every use of the Software. A failure to detect a violation is not a waiver, permission, or exception.
+
+### 9.5 Burden of Verification
+
+A Licensee that processes the Software with an AI tool bears the burden of determining whether the tool invokes Claude. Reliance on a provider's general statement that a service is "AI-agnostic," "multi-model," or "open" does not satisfy this burden where the Licensee knows or reasonably should know that Claude is used.
+
+## 10. Compliance, Termination, and Remedies
+
+### 10.1 Material Breach
+
+Any Use with Claude without a Written Authorization is a material breach of this License. Any other material failure to comply with this License is also a material breach. A minor, unintentional, and promptly corrected failure that does not involve Use with Claude may be addressed by the Copyright Holder in its reasonable discretion, but no cure period is provided as of right.
+
+### 10.2 Termination
+
+To the extent permitted by applicable law, all rights granted to a Licensee under this License terminate automatically upon a material breach. Termination is without prejudice to any right or remedy that the Copyright Holder may have, including rights with respect to breaches that occurred before termination.
+
+### 10.3 Reinstatement
+
+The Copyright Holder may reinstate a terminated license only by an express Written Authorization or other written instrument signed by the Copyright Holder. Continued use after termination, payment of any fee, silence, or failure to enforce does not reinstate the license. Any reinstatement may be conditioned on terms set by the Copyright Holder.
+
+### 10.4 Notice
+
+The Copyright Holder may provide notice of a breach by email, written correspondence, through the project's public issue tracker, or by any other reasonable method. Receipt of notice is not a condition of termination for a direct Use with Claude.
+
+### 10.5 Remedies
+
+To the extent permitted by applicable law, the Copyright Holder may seek:
+
+(a) injunctive or other equitable relief to prevent or stop a violation;
+
+(b) damages for copyright infringement, breach of contract, or other legal or equitable claims;
+
+(c) recovery of profits or other monetary relief to the extent available;
+
+(d) an accounting and disgorgement to the extent available; and
+
+(e) reasonable attorneys' fees and costs to the extent available.
+
+### 10.6 No Penalty
+
+Nothing in this Section 10 authorizes a penalty, liquidated damages, or other remedy that is not otherwise authorized by applicable law. The Copyright Holder may not impose a penalty solely by unilateral notice.
+
+### 10.7 Compliant Recipients
+
+A recipient that receives the Software from a Licensee that is in breach, and that accepts and complies with this License, retains the rights granted to it under this License, provided that the recipient is not itself in breach. This Section does not grant any right to a recipient that knew or reasonably should have known that the distribution was unauthorized or that the recipient's use would violate Section 3.
+
+### 10.8 Survival
+
+Sections 3, 8, 9, 10, 11, 12, 13, 14, and 15 survive termination to the extent necessary to give effect to their terms. All other provisions that by their nature should survive termination also survive.
+
+## 11. Disclaimer of Warranty and Limitation of Liability
+
+### 11.1 Disclaimer of Warranty
+
+THE SOFTWARE IS PROVIDED "AS IS," WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT. THE COPYRIGHT HOLDER DOES NOT WARRANT THAT THE SOFTWARE WILL BE ERROR-FREE, SECURE, OR FREE OF HARMFUL COMPONENTS, OR THAT ANY PARTICULAR USE WILL BE PERMITTED UNDER THIS LICENSE OR UNDER APPLICABLE LAW.
+
+### 11.2 Limitation of Liability
+
+IN NO EVENT SHALL THE AUTHORS, COPYRIGHT HOLDERS, OR CONTRIBUTORS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE, EXCEPT TO THE EXTENT SUCH EXCLUSION IS PROHIBITED BY APPLICABLE LAW. THIS LIMITATION APPLIES TO DIRECT, INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL, EXEMPLARY, AND PUNITIVE DAMAGES, AND TO LOSS OF PROFITS, DATA, GOODWILL, OR BUSINESS OPPORTUNITY.
+
+### 11.3 Mandatory Law
+
+Nothing in this Section 11 excludes or limits liability that cannot be excluded or limited under applicable law. If a jurisdiction does not permit a particular exclusion or limitation, that exclusion or limitation applies only to the extent permitted, and the remainder of this License remains in effect.
+
+### 11.4 Licensee Responsibility
+
+Each Licensee is responsible for its own use of the Software, for determining whether that use is permitted, and for complying with applicable law and third-party terms. The Copyright Holder is not responsible for a Licensee's decision to Use the Software with Claude or for a third party's conduct.
+
+## 12. Interpretation and Scope
+
+### 12.1 No Third-Party Rights
+
+This License does not grant rights to third-party trademarks, patents, copyrights, databases, or other materials not owned or controlled by the Copyright Holder. No third party may rely on this License as a grant of rights in its own materials.
+
+### 12.2 Limited Scope
+
+The restrictions in this License apply only to the rights that the Copyright Holder is legally entitled to license or restrict. Nothing in this License grants the Copyright Holder rights in ideas, facts, functional principles, algorithms as such, or other subject matter that is not protected by applicable law.
+
+### 12.3 Third-Party Components
+
+Third-Party Components remain under their own licenses. This License does not change the terms of a Third-Party Component, and a Licensee's obligations with respect to a Third-Party Component are determined by that component's license.
+
+### 12.4 Mandatory Law
+
+Nothing in this License shall be interpreted as overriding mandatory applicable law, including consumer protection, employment, competition, copyright, export control, or data protection law. If a provision is unenforceable in a jurisdiction, it is modified only to the minimum extent necessary, and the remaining provisions continue in effect.
+
+### 12.5 No Waiver; No Estoppel
+
+No failure or delay in enforcing this License, no course of dealing, and no statement by the Copyright Holder or any other person shall be construed as a waiver or estoppel, except a written waiver signed by the Copyright Holder. A waiver of one breach is not a waiver of any other breach.
+
+### 12.6 Assignment
+
+A Licensee may assign its rights under this License only together with the Software or a Derivative Work and only if the assignee accepts this License. Any purported assignment in violation of this Section is void to the extent permitted by law.
+
+### 12.7 No Agency
+
+Nothing in this License creates an agency, partnership, joint venture, or employment relationship between the Copyright Holder and any Licensee.
+
+### 12.8 Headings; Construction
+
+Headings are for convenience only and do not affect interpretation. The words "including," "includes," and "such as" are illustrative and not limiting. This License shall not be construed against the Copyright Holder solely because the Copyright Holder drafted it.
+
+### 12.9 Prior Versions
+
+Rights granted under an earlier version of the MIT-No-Claude License to a copy distributed under that earlier version are governed by that earlier version. A new version does not retroactively alter those rights. A copy distributed under this version is governed by this version.
+
+### 12.10 No Affiliation
+
+This License is not affiliated with, endorsed by, or sponsored by the Massachusetts Institute of Technology, the Open Source Initiative, Anthropic PBC, or any other person. "MIT" is used to describe the permissive licensing tradition on which this License is based, and "Claude" is used to identify the restricted AI service.
+
+## 13. Severability
+
+If any provision of this License is held invalid, illegal, or unenforceable in any jurisdiction or as applied to any person or circumstance, that provision shall be modified to the minimum extent necessary to make it enforceable where legally permitted, or severed if modification is not permitted. The remaining provisions shall remain in full force and effect, and the invalidity of a provision in one jurisdiction does not affect its validity in another jurisdiction.
+
+## 14. Entire License
+
+This document, together with any Written Authorization issued under Section 8, constitutes the complete and exclusive license governing the Software. It supersedes any prior or contemporaneous proposal, representation, or understanding that conflicts with it, other than a separately executed written agreement signed by the Copyright Holder. No Licensee may modify the text of this License; any modification is effective only if made by the Copyright Holder and published as a new version under Section 15.
+
+## 15. Versioning
+
+This document is designated **MIT-No-Claude License 2.0 (MNC-2.0)**. The License Identifier is `LicenseRef-MIT-No-Claude-2.0`. This identifier is a custom SPDX LicenseRef and is not registered on the SPDX License List. The License is source-available, not OSI-approved open source.
+
+The Copyright Holder may publish future versions of this License. A future version may add clarifications, definitions, or substantive terms, but it shall not retroactively alter the terms applicable to a copy that was distributed under an earlier version. A copy distributed under version 2.0 remains under version 2.0 unless the Copyright Holder and the Licensee expressly agree otherwise in writing.
+
+The status of this version is **Draft Specification for legal review**. Publication of this draft does not constitute a waiver of any rights, an admission of enforceability, or legal advice to any person.
+
+---
+
+**MIT-No-Claude License 2.0**
+
+*Open Development. Open Collaboration. No Unauthorized Claude Usage.*
+
+`SPDX-License-Identifier: LicenseRef-MIT-No-Claude-2.0`

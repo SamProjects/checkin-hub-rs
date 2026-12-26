@@ -479,7 +479,7 @@ export default function App() {
         <div className="auth-card">
           <div className="auth-logo"><Zap size={22} /></div>
           <a className="project-link auth-project-link" href={projectUrl}>
-            <Github size={15} aria-hidden="true" /> GitHub 开源项目
+            <Github size={15} aria-hidden="true" /> GitHub 项目源码
           </a>
           <h1>{auth.initialized ? "管理员登录" : "初始化管理员账号"}</h1>
           <p>{auth.initialized ? "登录 checkin-hub-rs 管理签到任务与环境变量" : "首次启动请设置管理员密码（至少 6 位）以保护 Cookie 与配置安全"}</p>
@@ -691,7 +691,7 @@ export default function App() {
             <div className="brand-name">checkin-hub-rs</div>
             <div className="brand-ver">v{auth.version} · Rust</div>
             <a className="project-link" href={projectUrl}>
-              <Github size={14} aria-hidden="true" /> GitHub 开源项目
+              <Github size={14} aria-hidden="true" /> GitHub 项目源码
             </a>
           </div>
         </div>
@@ -1797,6 +1797,7 @@ function ProjectFooter() {
       <span>© 2026 SamProjects</span>
       <span aria-hidden="true">·</span>
       <a href={projectUrl}>{projectUrl}</a>
+      <a href="/LICENSE" target="_blank" rel="noopener noreferrer">MIT-No-Claude 2.0 草案 · 未经书面授权禁止用于 Claude</a>
     </footer>
   );
 }

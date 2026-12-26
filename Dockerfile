@@ -10,7 +10,7 @@ RUN npm run build
 FROM rust:1-slim AS rust-builder
 RUN apt-get update -qq && apt-get install -y -qq libclang-dev pkg-config && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY Cargo.toml ./
+COPY Cargo.toml LICENSE ./
 COPY src ./src
 COPY config.example.toml ./
 COPY --from=web-builder /app/web/dist ./web/dist
@@ -22,6 +22,7 @@ RUN apt-get update -qq && apt-get install -y -qq ca-certificates tzdata && rm -r
 WORKDIR /app
 
 COPY --chmod=0755 --from=rust-builder /app/target/release/checkin-hub-rs /usr/local/bin/checkin-hub-rs
+COPY --chmod=0644 LICENSE /app/LICENSE
 COPY --chmod=0644 config.example.toml /app/config.example.toml
 COPY --chown=10001:10001 plugins /app/plugins
 RUN mkdir -p /app/data /app/plugins && chown 10001:10001 /app/data /app/plugins && \

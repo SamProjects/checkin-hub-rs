@@ -1,5 +1,7 @@
 # checkin-hub-rs
 
+[MIT-No-Claude 2.0 草案](LICENSE) · 未经事先书面授权，禁止将本项目用于 Claude。
+
 用 Rust 写的轻量签到调度工具，打算用来替代青龙面板，主要跑在 ARMv7 OpenWrt 软路由和 Linux 服务器上。
 
 ## 定时备份
@@ -235,9 +237,13 @@ cargo build --release
 - `aarch64-unknown-linux-musl`
 - `armv7-unknown-linux-musleabihf`（OpenWrt）
 
-## License
+## 许可协议
 
-MIT
+Copyright (c) 2026 SamProjects
+
+本项目采用 [MIT-No-Claude License 2.0 草案（MNC-2.0）](LICENSE)，标识为 `LicenseRef-MIT-No-Claude-2.0`。源码可查阅，该许可不属于 OSI 批准的开源许可证。未经版权持有人事先书面授权，禁止将本项目用于 Claude，包括 Claude Code、API 及第三方集成。授权范围和再分发条件请参阅许可全文第 3、5、8 节。
+
+本次变更不追溯已按 MIT 许可分发的旧副本。第三方组件沿用各自许可。[协议模板来源](https://github.com/Lucas8888-admin/MIT-No-Claude/blob/main/LICENSE)。
 
 ## 0.2.0 升级说明
 
