@@ -340,15 +340,36 @@ const LOGIN_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs
 const MAX_FAILURE_IPS: usize = 1024;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(default)]
 struct LoginAlertSettings {
     success: bool,
     failure: bool,
     threshold: i64,
+    lock_enabled: bool,
+    lock_threshold: i64,
+    lock_minutes: i64,
+}
+
+#[derive(Deserialize)]
+struct LoginAlertUpdate {
+    success: bool,
+    failure: bool,
+    threshold: i64,
+    lock_enabled: Option<bool>,
+    lock_threshold: Option<i64>,
+    lock_minutes: Option<i64>,
 }
 
 impl Default for LoginAlertSettings {
     fn default() -> Self {
-        Self { success: false, failure: false, threshold: 5 }
+        Self {
+            success: false,
+            failure: false,
+            threshold: 5,
+            lock_enabled: false,
+            lock_threshold: 5,
+            lock_minutes: 15,
+        }
     }
 }
 
@@ -364,6 +385,8 @@ impl LoginAlertSettings {
 
     fn valid(self) -> bool {
         (1..=100).contains(&self.threshold)
+            && (1..=100).contains(&self.lock_threshold)
+            && (1..=1440).contains(&self.lock_minutes)
     }
 }
 
@@ -371,12 +394,28 @@ struct LoginFailures {
     since: Instant,
     count: u8,
     notified: bool,
+    lock_count: u8,
+    locked_until: Option<Instant>,
+}
+
+impl LoginFailures {
+    fn new(now: Instant) -> Self {
+        Self { since: now, count: 0, notified: false, lock_count: 0, locked_until: None }
+    }
+
+    fn is_current(&self, now: Instant) -> bool {
+        self.locked_until.map_or_else(
+            || now.duration_since(self.since) < LOGIN_FAILURE_WINDOW,
+            |until| until > now,
+        )
+    }
 }
 
 #[derive(Clone)]
 struct LoginAlerts {
     failures: Arc<std::sync::Mutex<HashMap<IpAddr, LoginFailures>>>,
     slots: Arc<tokio::sync::Semaphore>,
+    overflow_warning: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 impl LoginAlerts {
@@ -384,6 +423,7 @@ impl LoginAlerts {
         Self {
             failures: Default::default(),
             slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            overflow_warning: Default::default(),
         }
     }
 
@@ -393,25 +433,50 @@ impl LoginAlerts {
             failures.remove(&ip);
             return settings.success;
         }
-        if !settings.failure {
+        if !settings.failure && !settings.lock_enabled {
             return false;
         }
         if failures.len() >= MAX_FAILURE_IPS && !failures.contains_key(&ip) {
-            failures.retain(|_, entry| now.duration_since(entry.since) < LOGIN_FAILURE_WINDOW);
+            failures.retain(|_, entry| entry.is_current(now));
             if failures.len() >= MAX_FAILURE_IPS {
+                let mut warning = self.overflow_warning.lock().unwrap();
+                if warning.is_none_or(|last| now.duration_since(last).as_secs() >= 60) {
+                    tracing::warn!("登录失败跟踪已达容量上限，跳过新来源");
+                    *warning = Some(now);
+                }
                 return false;
             }
         }
-        let entry = failures.entry(ip).or_insert(LoginFailures { since: now, count: 0, notified: false });
-        if now.duration_since(entry.since) >= LOGIN_FAILURE_WINDOW {
-            *entry = LoginFailures { since: now, count: 0, notified: false };
+        let entry = failures.entry(ip).or_insert_with(|| LoginFailures::new(now));
+        if !entry.is_current(now) {
+            *entry = LoginFailures::new(now);
+        } else if entry.locked_until.is_some() {
+            return false;
         }
         entry.count = entry.count.saturating_add(1);
-        if entry.notified || i64::from(entry.count) < settings.threshold {
+        if settings.lock_enabled {
+            entry.lock_count = entry.lock_count.saturating_add(1);
+            if i64::from(entry.lock_count) >= settings.lock_threshold {
+                let duration = std::time::Duration::from_secs(settings.lock_minutes as u64 * 60);
+                entry.locked_until = Some(now + duration);
+            }
+        }
+        if !settings.failure || entry.notified || i64::from(entry.count) < settings.threshold {
             return false;
         }
         entry.notified = true;
         true
+    }
+
+    fn retry_after(&self, ip: IpAddr, now: Instant) -> Option<u64> {
+        let mut failures = self.failures.lock().unwrap();
+        let until = failures.get(&ip)?.locked_until?;
+        let remaining = until.saturating_duration_since(now);
+        if remaining.is_zero() {
+            failures.remove(&ip);
+            return None;
+        }
+        Some(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
     }
 
     fn record(&self, st: &WebState, peer: Option<IpAddr>, username: &str, ok: bool) {
@@ -456,20 +521,36 @@ async fn save_login_alerts(
     State(st): State<WebState>,
     Extension(alerts): Extension<LoginAlerts>,
     headers: HeaderMap,
-    Json(settings): Json<LoginAlertSettings>,
+    Json(update): Json<LoginAlertUpdate>,
 ) -> Response {
     if let Err(error) = verify_auth(&st.db, &headers) {
         return error.into_response();
     }
+    let _auth = AUTH_LOCK.lock().await;
+    let previous = LoginAlertSettings::load(&st.db);
+    let settings = LoginAlertSettings {
+        success: update.success,
+        failure: update.failure,
+        threshold: update.threshold,
+        lock_enabled: update.lock_enabled.unwrap_or(previous.lock_enabled),
+        lock_threshold: update.lock_threshold.unwrap_or(previous.lock_threshold),
+        lock_minutes: update.lock_minutes.unwrap_or(previous.lock_minutes),
+    };
     if !settings.valid() {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "连续登录失败次数须为 1 到 100"}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "提醒和锁定的失败次数须为 1 到 100，锁定分钟须为 1 到 1440"}))).into_response();
     }
     let value = json!(settings).to_string();
     if st.db.set_setting(LOGIN_ALERTS_KEY, &value).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "登录提醒设置保存失败"}))).into_response();
     }
-    if !settings.failure {
-        alerts.failures.lock().unwrap().clear();
+    let mut failures = alerts.failures.lock().unwrap();
+    if !settings.failure && !settings.lock_enabled {
+        failures.clear();
+    } else if !settings.lock_enabled {
+        failures.retain(|_, entry| entry.locked_until.is_none());
+        for entry in failures.values_mut() {
+            entry.lock_count = 0;
+        }
     }
     Json(settings).into_response()
 }
@@ -479,9 +560,20 @@ async fn auth_login(
     Extension(alerts): Extension<LoginAlerts>,
     peer: Option<Extension<IpAddr>>,
     Json(body): Json<AuthPayload>,
-) -> impl IntoResponse {
+) -> Response {
     let _auth = AUTH_LOCK.lock().await;
     let peer = peer.map(|Extension(ip)| ip);
+    let settings = LoginAlertSettings::load(&st.db);
+    if settings.lock_enabled {
+        if let Some(seconds) = peer.and_then(|ip| alerts.retry_after(ip, Instant::now())) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, seconds.to_string())],
+                Json(json!({ "error": format!("登录失败次数过多，请在 {seconds} 秒后重试") })),
+            )
+                .into_response();
+        }
+    }
 
     let stored_user = st
         .db
@@ -501,7 +593,7 @@ async fn auth_login(
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "用户名或密码错误" })),
-        );
+        ).into_response();
     }
     let valid = match stored_hash.split(':').collect::<Vec<_>>().as_slice() {
         ["pbkdf2", salt, _] => derive_password(body.password.clone(), salt.to_string()).await
@@ -514,7 +606,7 @@ async fn auth_login(
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "用户名或密码错误" })),
-        );
+        ).into_response();
     }
     if !stored_hash.starts_with("pbkdf2:") {
         if let Some(hash) = derive_password(body.password, random_hex(16)).await {
@@ -528,7 +620,7 @@ async fn auth_login(
     (
         StatusCode::OK,
         Json(json!({ "token": token, "username": stored_user })),
-    )
+    ).into_response()
 }
 
 async fn auth_change_password(
@@ -2501,8 +2593,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn login_lock_expires_without_extension_and_resets_failed_attempts() {
+        use std::time::Duration;
+
+        let legacy = r#"{"success":false,"failure":true,"threshold":7}"#;
+        let previous: LoginAlertSettings = serde_json::from_str(legacy).unwrap();
+        assert!(!previous.lock_enabled);
+        assert_eq!((previous.lock_threshold, previous.lock_minutes), (5, 15));
+        let update: LoginAlertUpdate = serde_json::from_str(legacy).unwrap();
+        assert!(update.lock_enabled.is_none());
+
+        let settings = LoginAlertSettings {
+            lock_enabled: true,
+            lock_threshold: 2,
+            lock_minutes: 15,
+            ..Default::default()
+        };
+        assert!(!LoginAlertSettings { lock_minutes: 1441, ..settings }.valid());
+        assert!(!LoginAlertSettings { lock_threshold: 0, ..settings }.valid());
+        let alerts = LoginAlerts::new();
+        let ip = "192.0.2.1".parse().unwrap();
+        let other = "192.0.2.2".parse().unwrap();
+        let now = Instant::now();
+        assert!(!alerts.should_notify(settings, ip, false, now));
+        assert_eq!(alerts.retry_after(ip, now), None);
+        assert!(!alerts.should_notify(settings, ip, true, now));
+        assert!(!alerts.should_notify(settings, ip, false, now));
+        assert_eq!(alerts.retry_after(ip, now), None);
+        assert!(!alerts.should_notify(settings, ip, false, now));
+        assert_eq!(alerts.retry_after(ip, now), Some(900));
+        assert_eq!(alerts.retry_after(other, now), None);
+        let later = now + Duration::from_millis(600_500);
+        assert!(!alerts.should_notify(settings, ip, false, later));
+        assert_eq!(alerts.retry_after(ip, later), Some(300));
+        let expired = now + Duration::from_secs(900);
+        assert_eq!(alerts.retry_after(ip, expired), None);
+        assert!(!alerts.should_notify(settings, ip, false, expired));
+        assert_eq!(alerts.retry_after(ip, expired), None);
+    }
+
+    #[test]
     fn login_alerts_count_consecutive_failures_per_peer() {
-        let settings = LoginAlertSettings { success: true, failure: true, threshold: 2 };
+        let settings = LoginAlertSettings { success: true, failure: true, threshold: 2, ..Default::default() };
         assert!(!LoginAlertSettings::default().success);
         assert!(!LoginAlertSettings::default().failure);
         assert_eq!(LoginAlertSettings::default().threshold, 5);
