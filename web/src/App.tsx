@@ -119,6 +119,7 @@ export default function App() {
   const [auth, setAuth] = useState<{ initialized: boolean; authenticated: boolean; username: string; version: string } | null>(null);
   const [authUser, setAuthUser] = useState("");
   const [rememberLogin, setRememberLogin] = useState(false);
+  const [authError, setAuthError] = useState("");
   const [setupCode, setSetupCode] = useState("");
   const [authPass, setAuthPass] = useState("");
   const [tab, setTab] = useState<TabKey>("dashboard");
@@ -432,6 +433,7 @@ export default function App() {
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAuthError("");
     try {
       const endpoint = auth?.initialized ? "/api/auth/login" : "/api/auth/setup";
       const res = await api(endpoint, { method: "POST", body: JSON.stringify({ username: authUser, password: authPass, setup_code: auth?.initialized ? undefined : setupCode }) });
@@ -440,7 +442,9 @@ export default function App() {
       setAuthPass("");
       toast(auth?.initialized ? "登录成功" : "管理员初始化完成");
       boot();
-    } catch (err: any) { toast(err.message); }
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "登录请求失败");
+    }
   };
 
   const logout = async () => {
@@ -485,6 +489,7 @@ export default function App() {
                 记住登录状态（7 天）
               </label>
             </div>
+            {authError && <p className="security-alert" role="alert">{authError}</p>}
             <button type="submit" className="btn primary" style={{ width: "100%" }}>
               {auth.initialized ? "登录控制台" : "完成初始化"}
             </button>
@@ -1468,11 +1473,23 @@ export default function App() {
   );
 }
 
-type LoginAlertSettings = { success: boolean; failure: boolean; threshold: number };
+type LoginAlertSettings = {
+  success: boolean;
+  failure: boolean;
+  threshold: number;
+  lock_enabled: boolean;
+  lock_threshold: number;
+  lock_minutes: number;
+};
+
+type LoginAlertForm = Omit<LoginAlertSettings, "threshold" | "lock_threshold" | "lock_minutes"> & {
+  threshold: string;
+  lock_threshold: string;
+  lock_minutes: string;
+};
 
 function LoginAlerts() {
-  const [alerts, setAlerts] = useState<LoginAlertSettings | null>(null);
-  const [threshold, setThreshold] = useState("5");
+  const [alerts, setAlerts] = useState<LoginAlertForm | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ error: boolean; text: string } | null>(null);
@@ -1482,9 +1499,14 @@ function LoginAlerts() {
     setFeedback(null);
     void api<LoginAlertSettings>("/api/auth/alerts", { signal: controller.signal }).then(result => {
       if (controller.signal.aborted) return;
-      const value = result.threshold ?? 5;
-      setAlerts({ success: result.success === true, failure: result.failure === true, threshold: value });
-      setThreshold(String(value));
+      setAlerts({
+        success: result.success === true,
+        failure: result.failure === true,
+        threshold: String(result.threshold ?? 5),
+        lock_enabled: result.lock_enabled === true,
+        lock_threshold: String(result.lock_threshold ?? 5),
+        lock_minutes: String(result.lock_minutes ?? 15),
+      });
     }).catch(error => {
       if (!controller.signal.aborted) {
         setFeedback({ error: true, text: error instanceof Error ? error.message : "无法读取登录提醒设置" });
@@ -1496,20 +1518,25 @@ function LoginAlerts() {
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!alerts || saving) return;
-    const value = Number(threshold);
-    if (!Number.isInteger(value) || value < 1 || value > 100) {
-      setFeedback({ error: true, text: "失败阈值须为 1 到 100 的整数" });
+    const threshold = Number(alerts.threshold);
+    const lock_threshold = Number(alerts.lock_threshold);
+    const lock_minutes = Number(alerts.lock_minutes);
+    if (![threshold, lock_threshold].every(value => Number.isInteger(value) && value >= 1 && value <= 100)) {
+      setFeedback({ error: true, text: "提醒和锁定阈值均须为 1 到 100 的整数" });
+      return;
+    }
+    if (!Number.isInteger(lock_minutes) || lock_minutes < 1 || lock_minutes > 1440) {
+      setFeedback({ error: true, text: "锁定时长须为 1 到 1440 分钟" });
       return;
     }
     setSaving(true);
     setFeedback(null);
     try {
       await api("/api/auth/alerts", {
-        method: "POST", body: JSON.stringify({ ...alerts, threshold: value }),
+        method: "POST",
+        body: JSON.stringify({ ...alerts, threshold, lock_threshold, lock_minutes } satisfies LoginAlertSettings),
       });
-      setAlerts({ ...alerts, threshold: value });
-      setThreshold(String(value));
-      setFeedback({ error: false, text: "登录提醒已保存" });
+      setFeedback({ error: false, text: "登录安全设置已保存" });
     } catch (error) {
       setFeedback({ error: true, text: error instanceof Error ? error.message : "无法保存登录提醒设置" });
     } finally {
@@ -1519,7 +1546,7 @@ function LoginAlerts() {
 
   return (
     <div className="card" style={{ maxWidth: 520, marginTop: 16 }}>
-      <div className="card-header"><h3 className="card-title">登录提醒</h3></div>
+      <div className="card-header"><h3 className="card-title">登录提醒与 IP 锁定</h3></div>
       <p>通过已启用的通知渠道发送提醒。成功和连续失败提醒默认关闭。</p>
       {alerts ? (
         <form onSubmit={save}>
@@ -1532,10 +1559,29 @@ function LoginAlerts() {
           <div className="field">
             <label htmlFor="login-alert-threshold">连续失败阈值</label>
             <input id="login-alert-threshold" type="number" min={1} max={100} step={1} required
-              value={threshold} disabled={saving} onChange={e => setThreshold(e.target.value)} />
+              value={alerts.threshold} disabled={saving} onChange={e => setAlerts({ ...alerts, threshold: e.target.value })} />
             <small>按服务接收到连接的 TCP IP 统计。10 分钟内连续失败达到阈值时通知一次，登录成功后清零。</small>
           </div>
-          <button className="btn primary" type="submit" disabled={saving}>{saving ? "正在保存…" : "保存登录提醒"}</button>
+          <div className="field">
+            <label><input type="checkbox" checked={alerts.lock_enabled} disabled={saving}
+              onChange={e => setAlerts({ ...alerts, lock_enabled: e.target.checked })} /> 单 IP 连续登录失败时临时锁定</label>
+            <small>默认关闭。按服务看到的 TCP 来源 IP 统计 10 分钟内的连续失败，登录成功后清零。锁定期间的请求不会延长时限。关闭锁定或重启服务会解除现有锁定，重启也会清空失败计数。</small>
+            <small>经过反向代理的用户可能共享代理 IP，锁定该 IP 会一起阻止这些用户登录。</small>
+          </div>
+          <div className="field">
+            <label htmlFor="login-lock-threshold">触发锁定的连续失败次数</label>
+            <input id="login-lock-threshold" type="number" min={1} max={100} step={1} required
+              value={alerts.lock_threshold} disabled={saving} onChange={e => setAlerts({ ...alerts, lock_threshold: e.target.value })} />
+          </div>
+          <div className="field">
+            <label htmlFor="login-lock-minutes">锁定时长（分钟）</label>
+            <input id="login-lock-minutes" type="number" min={1} max={1440} step={1} required
+              value={alerts.lock_minutes} disabled={saving} onChange={e => setAlerts({ ...alerts, lock_minutes: e.target.value })} />
+          </div>
+          {alerts.failure && alerts.lock_enabled && Number(alerts.threshold) > Number(alerts.lock_threshold) && (
+            <p className="security-alert" role="status">失败提醒阈值高于锁定阈值。同一 IP 会先被锁定，锁定期间的请求不会累计到提醒阈值。</p>
+          )}
+          <button className="btn primary" type="submit" disabled={saving}>{saving ? "正在保存…" : "保存登录安全设置"}</button>
         </form>
       ) : feedback ? (
         <button className="btn" type="button" onClick={() => setLoadAttempt(attempt => attempt + 1)}>重新加载</button>
