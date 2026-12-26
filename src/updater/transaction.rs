@@ -53,6 +53,31 @@ fn read_small(path: &Path) -> Result<String> {
     Ok(value)
 }
 
+fn read_approved_version(path: &Path, owner: (u32, u32)) -> Result<String> {
+    const LIMIT: u64 = 32; // Three u32 components and two dots.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && (meta.uid(), meta.gid()) == owner && meta.nlink() == 1,
+        "unsafe approved version file"
+    );
+    ensure!(meta.len() <= LIMIT, "approved version exceeds size limit");
+    // Reopen the inspected inode, since the service can replace its inbox entry.
+    let mut value = String::new();
+    File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?
+        .take(LIMIT + 1)
+        .read_to_string(&mut value)?;
+    ensure!(
+        value.len() as u64 <= LIMIT,
+        "approved version exceeds size limit"
+    );
+    version(&value)?;
+    Ok(value)
+}
+
 fn version(value: &str) -> Result<[u32; 3]> {
     let parts = value
         .split('.')
@@ -254,29 +279,32 @@ impl Installation {
 
     async fn prepare(&self) -> Result<u8> {
         self.status("running")?;
+        let approved_path = self.request.with_file_name("approved-version");
+        let owner = crate::privilege::parse_ids(&self.service_ids)?;
+        let approved = read_approved_version(&approved_path, owner);
+        let cleanup = remove_if_present(&approved_path);
         // Removing a directory never follows a symlink and fails if it contains files.
         fs::remove_dir(&self.request).context("cannot consume empty upgrade request")?;
+        let approved = approved.context("cannot read approved upgrade version")?;
+        cleanup.context("cannot consume approved upgrade version")?;
+
         let saved = read_small(&self.bin.join("version"))?;
         let current = saved.strip_suffix('\n').unwrap_or(&saved);
         let old = version(current)?;
-        let program = self.work.join("program");
-        let Some(next) = download::fetch(current, &program, &self.service_ids).await? else {
-            self.status("idle")?;
-            self.cleanup()?;
-            return Ok(0);
-        };
-        let new = version(&next)?;
+        let new = version(&approved)?;
         ensure!(
             old[..2] == new[..2] && old[2] < new[2],
-            "release is not a newer patch"
+            "approved release is not a newer patch"
         );
+        let program = self.work.join("program");
+        download::fetch(current, &approved, &program, &self.service_ids).await?;
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
         File::open(&program)?.sync_all()?;
         fs::hard_link(self.bin.join("checkin-hub-rs"), self.work.join("backup"))?;
         sync_dir(&self.work)?;
         self.save_journal(&Journal::Switching {
             current: current.to_owned(),
-            next,
+            next: approved,
         })?;
         fs::rename(program, self.bin.join("checkin-hub-rs"))?;
         sync_dir(&self.bin)?;
@@ -381,6 +409,35 @@ pub async fn run(service_ids: &str, port: Option<u16>) -> Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_only_bounded_canonical_service_owned_approval() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("checkin-approval-{}", rand::random::<u64>()));
+        fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let approved = dir.join("approved");
+            fs::write(&approved, "0.3.10")?;
+            let meta = fs::metadata(&approved)?;
+            let owner = (meta.uid(), meta.gid());
+            assert_eq!(read_approved_version(&approved, owner)?, "0.3.10");
+            assert!(read_approved_version(&approved, (owner.0 ^ 1, owner.1)).is_err());
+            let alias = dir.join("alias");
+            std::os::unix::fs::symlink(&approved, &alias)?;
+            assert!(read_approved_version(&alias, owner).is_err());
+            fs::remove_file(&alias)?;
+            fs::hard_link(&approved, &alias)?;
+            assert!(read_approved_version(&approved, owner).is_err());
+            fs::remove_file(&alias)?;
+            assert!(read_approved_version(&dir, owner).is_err());
+            for value in ["v0.3.10", "0.3.10\n", "0.3.010", &"1".repeat(33)] {
+                fs::write(&approved, value)?;
+                assert!(read_approved_version(&approved, owner).is_err());
+            }
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
+    }
 
     #[test]
     fn pending_replacement_recovers_program_and_version_once() -> Result<()> {

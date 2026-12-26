@@ -16,7 +16,7 @@ use std::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-const RELEASES: &str = "https://api.github.com/repos/SamProjects/checkin-hub-rs/releases/latest";
+const TAGS: &str = "https://api.github.com/repos/SamProjects/checkin-hub-rs/releases/tags";
 const DOWNLOADS: &str = "https://github.com/SamProjects/checkin-hub-rs/releases/download";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 128 * 1024 * 1024;
@@ -307,10 +307,15 @@ async fn read_header(
 }
 
 /// The caller must serialize fetches and own the protected destination directory.
-pub async fn fetch(current: &str, destination: &Path, service_ids: &str) -> Result<Option<String>> {
+pub async fn fetch(
+    current: &str,
+    approved: &str,
+    destination: &Path,
+    service_ids: &str,
+) -> Result<()> {
     let installed = version(current).context("Invalid installed version")?;
     let mut child = Command::from(super::service_command(service_ids)?)
-        .args(["maintenance", "fetch", service_ids, current])
+        .args(["maintenance", "fetch", service_ids, current, approved])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -346,12 +351,17 @@ pub async fn fetch(current: &str, destination: &Path, service_ids: &str) -> Resu
         }
     };
     let Some((next, signature, _archive, file, digest)) = received else {
-        return Ok(None);
+        anyhow::bail!("Approved release was not fetched");
     };
 
     let name = asset_name()?;
     let manifest = format!("checkin-hub-rs v{next} {name} {digest}\n");
     verify_manifest(&public_key()?, &signature, manifest.as_bytes())?;
+
+    ensure!(
+        next == approved,
+        "Fetched release differs from approved version"
+    );
 
     let program = TempFile::prepare(destination, ".extract")?;
     let output = program.create(0o600)?;
@@ -359,14 +369,19 @@ pub async fn fetch(current: &str, destination: &Path, service_ids: &str) -> Resu
     output.set_permissions(fs::Permissions::from_mode(0o755))?;
     output.sync_all()?;
     fs::rename(&program.0, destination)?;
-    Ok(Some(next))
+    Ok(())
 }
 
-pub async fn stream(current: &str) -> Result<()> {
+pub async fn stream(current: &str, approved: &str) -> Result<()> {
     let current = version(current).context("Invalid installed version")?;
+    ensure!(
+        newer_patch(current, approved)?,
+        "Approved release is not a newer patch"
+    );
+    let url = format!("{TAGS}/v{approved}");
     let client = client()?;
     let release: Release = serde_json::from_slice(
-        &limited_bytes(response(&client, RELEASES, 20).await?, 1024 * 1024).await?,
+        &limited_bytes(response(&client, &url, 20).await?, 1024 * 1024).await?,
     )?;
     ensure!(
         !release.draft && !release.prerelease,
@@ -376,12 +391,11 @@ pub async fn stream(current: &str) -> Result<()> {
         .tag_name
         .strip_prefix('v')
         .context("Invalid release tag")?;
+    ensure!(
+        next == approved,
+        "Release tag differs from approved version"
+    );
     let mut output = io::stdout().lock();
-    if !newer_patch(current, next)? {
-        output.write_all(&[0])?;
-        output.flush()?;
-        return Ok(());
-    }
 
     let name = asset_name()?;
     let digest = release

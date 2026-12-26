@@ -35,7 +35,7 @@ pub fn run(args: &[String]) -> Result<u8> {
         ("verify", [port]) => {
             return runtime()?.block_on(transaction::run(ids, Some(parse_port(port)?)));
         }
-        ("ready" | "fetch", [_]) | ("probe", [_, _]) => privilege::apply(Some(ids))?,
+        ("ready", [_]) | ("probe" | "fetch", [_, _]) => privilege::apply(Some(ids))?,
         _ => bail!("invalid maintenance command or arguments"),
     }
 
@@ -47,7 +47,7 @@ pub fn run(args: &[String]) -> Result<u8> {
         ("probe", [version, port]) => {
             runtime.block_on(transaction::ready(version, parse_port(port)?))?
         }
-        ("fetch", [current]) => runtime.block_on(download::stream(current))?,
+        ("fetch", [current, approved]) => runtime.block_on(download::stream(current, approved))?,
         _ => unreachable!(),
     }
     Ok(0)
