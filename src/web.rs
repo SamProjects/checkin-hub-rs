@@ -9,13 +9,14 @@ use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post, put};
-use axum::Router;
+use axum::{Extension, Router};
 use rand::RngCore;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::info;
@@ -162,6 +163,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/password", post(auth_change_password))
         .route("/api/auth/logs", get(auth_login_logs))
+        .route("/api/auth/alerts", get(get_login_alerts).post(save_login_alerts))
         // Protected API endpoints
         .route("/api/dashboard", get(get_dashboard))
         .route("/api/cron/preview", post(preview_cron))
@@ -197,6 +199,7 @@ pub fn build_router(state: WebState) -> Router {
             ));
             response
         }))
+        .layer(Extension(LoginAlerts::new()))
         .with_state(state)
 }
 
@@ -213,8 +216,8 @@ pub async fn serve(state: WebState, host: &str, port: u16) -> anyhow::Result<()>
     let slots = Arc::new(tokio::sync::Semaphore::new(20));
     loop {
         let permit = slots.clone().acquire_owned().await?;
-        let (socket, _) = axum::serve::Listener::accept(&mut listener).await;
-        let service = TowerToHyperService::new(app.clone());
+        let (socket, peer) = axum::serve::Listener::accept(&mut listener).await;
+        let service = TowerToHyperService::new(app.clone().layer(Extension(peer.ip().to_canonical())));
         tokio::spawn(async move {
             let _permit = permit;
             let result = hyper::server::conn::http1::Builder::new()
@@ -332,18 +335,153 @@ async fn auth_setup(
     )
 }
 
+const LOGIN_ALERTS_KEY: &str = "auth_login_alerts";
+const LOGIN_FAILURE_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+const MAX_FAILURE_IPS: usize = 1024;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct LoginAlertSettings {
+    success: bool,
+    failure: bool,
+    threshold: i64,
+}
+
+impl Default for LoginAlertSettings {
+    fn default() -> Self {
+        Self { success: false, failure: false, threshold: 5 }
+    }
+}
+
+impl LoginAlertSettings {
+    fn load(db: &Database) -> Self {
+        db.get_setting(LOGIN_ALERTS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_str::<Self>(&value).ok())
+            .filter(|settings| settings.valid())
+            .unwrap_or_default()
+    }
+
+    fn valid(self) -> bool {
+        (1..=100).contains(&self.threshold)
+    }
+}
+
+struct LoginFailures {
+    since: Instant,
+    count: u8,
+    notified: bool,
+}
+
+#[derive(Clone)]
+struct LoginAlerts {
+    failures: Arc<std::sync::Mutex<HashMap<IpAddr, LoginFailures>>>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl LoginAlerts {
+    fn new() -> Self {
+        Self {
+            failures: Default::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        }
+    }
+
+    fn should_notify(&self, settings: LoginAlertSettings, ip: IpAddr, ok: bool, now: Instant) -> bool {
+        let mut failures = self.failures.lock().unwrap();
+        if ok {
+            failures.remove(&ip);
+            return settings.success;
+        }
+        if !settings.failure {
+            return false;
+        }
+        if failures.len() >= MAX_FAILURE_IPS && !failures.contains_key(&ip) {
+            failures.retain(|_, entry| now.duration_since(entry.since) < LOGIN_FAILURE_WINDOW);
+            if failures.len() >= MAX_FAILURE_IPS {
+                return false;
+            }
+        }
+        let entry = failures.entry(ip).or_insert(LoginFailures { since: now, count: 0, notified: false });
+        if now.duration_since(entry.since) >= LOGIN_FAILURE_WINDOW {
+            *entry = LoginFailures { since: now, count: 0, notified: false };
+        }
+        entry.count = entry.count.saturating_add(1);
+        if entry.notified || i64::from(entry.count) < settings.threshold {
+            return false;
+        }
+        entry.notified = true;
+        true
+    }
+
+    fn record(&self, st: &WebState, peer: Option<IpAddr>, username: &str, ok: bool) {
+        let ip = peer.map(|ip| ip.to_string()).unwrap_or_default();
+        let end = username.char_indices().nth(128).map_or(username.len(), |(end, _)| end);
+        let username = if ok { username } else { &username[..end] };
+        let _ = st.db.record_login(username, &ip, ok);
+
+        let Some(peer) = peer else { return };
+        let settings = LoginAlertSettings::load(&st.db);
+        if !self.should_notify(settings, peer, ok, Instant::now()) {
+            return;
+        }
+        let Ok(permit) = Arc::clone(&self.slots).try_acquire_owned() else {
+            tracing::warn!("登录提醒并发已满，跳过本次通知");
+            return;
+        };
+        let timezone = st.config.global.timezone.parse().unwrap_or(chrono_tz::UTC);
+        let time = chrono::Utc::now().with_timezone(&timezone).to_rfc3339();
+        let st = st.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let (title, body) = if ok {
+                ("面板登录成功", format!("来源 IP：{peer}\n发生时间：{time}"))
+            } else {
+                ("面板登录失败提醒", format!("来源 IP：{peer}\n发生时间：{time}\n10 分钟内连续登录失败达到 {} 次。", settings.threshold))
+            };
+            let config = st.db.get_notify_config(&st.config.notify);
+            Notifier::new(config).send(title, &body).await;
+        });
+    }
+}
+
+async fn get_login_alerts(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if let Err(error) = verify_auth(&st.db, &headers) {
+        return error.into_response();
+    }
+    Json(LoginAlertSettings::load(&st.db)).into_response()
+}
+
+async fn save_login_alerts(
+    State(st): State<WebState>,
+    Extension(alerts): Extension<LoginAlerts>,
+    headers: HeaderMap,
+    Json(settings): Json<LoginAlertSettings>,
+) -> Response {
+    if let Err(error) = verify_auth(&st.db, &headers) {
+        return error.into_response();
+    }
+    if !settings.valid() {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "连续登录失败次数须为 1 到 100"}))).into_response();
+    }
+    let value = json!(settings).to_string();
+    if st.db.set_setting(LOGIN_ALERTS_KEY, &value).is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "登录提醒设置保存失败"}))).into_response();
+    }
+    if !settings.failure {
+        alerts.failures.lock().unwrap().clear();
+    }
+    Json(settings).into_response()
+}
+
 async fn auth_login(
     State(st): State<WebState>,
-    headers: HeaderMap,
+    Extension(alerts): Extension<LoginAlerts>,
+    peer: Option<Extension<IpAddr>>,
     Json(body): Json<AuthPayload>,
 ) -> impl IntoResponse {
     let _auth = AUTH_LOCK.lock().await;
-    let ip = headers
-        .get("x-forwarded-for")
-        .or_else(|| headers.get("x-real-ip"))
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("内网IP")
-        .to_string();
+    let peer = peer.map(|Extension(ip)| ip);
 
     let stored_user = st
         .db
@@ -359,7 +497,7 @@ async fn auth_login(
         .unwrap_or_default();
 
     if stored_user.is_empty() || body.username.trim() != stored_user {
-        let _ = st.db.record_login(body.username.trim(), &ip, false);
+        alerts.record(&st, peer, body.username.trim(), false);
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "用户名或密码错误" })),
@@ -372,7 +510,7 @@ async fn auth_login(
         _ => false,
     };
     if !valid {
-        let _ = st.db.record_login(&stored_user, &ip, false);
+        alerts.record(&st, peer, &stored_user, false);
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "用户名或密码错误" })),
@@ -385,7 +523,7 @@ async fn auth_login(
             }
         }
     }
-    let _ = st.db.record_login(&stored_user, &ip, true);
+    alerts.record(&st, peer, &stored_user, true);
     let token = issue_token(&st.db, &stored_user);
     (
         StatusCode::OK,
@@ -2361,6 +2499,46 @@ async fn check_update(State(st): State<WebState>, headers: HeaderMap) -> impl In
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_alerts_count_consecutive_failures_per_peer() {
+        let settings = LoginAlertSettings { success: true, failure: true, threshold: 2 };
+        assert!(!LoginAlertSettings::default().success);
+        assert!(!LoginAlertSettings::default().failure);
+        assert_eq!(LoginAlertSettings::default().threshold, 5);
+        assert!(!LoginAlertSettings { threshold: 101, ..settings }.valid());
+
+        let alerts = LoginAlerts::new();
+        let ip = "192.0.2.1".parse().unwrap();
+        let other = "192.0.2.2".parse().unwrap();
+        let now = Instant::now();
+        assert!(!alerts.should_notify(settings, ip, false, now));
+        assert!(!alerts.should_notify(settings, other, false, now));
+        assert!(alerts.should_notify(settings, ip, false, now));
+        assert!(!alerts.should_notify(settings, ip, false, now));
+        assert!(alerts.should_notify(settings, ip, true, now));
+        assert!(!alerts.should_notify(settings, ip, false, now));
+        assert!(alerts.should_notify(settings, ip, false, now));
+        let later = now + LOGIN_FAILURE_WINDOW;
+        assert!(!alerts.should_notify(settings, other, false, later));
+        assert!(alerts.should_notify(settings, other, false, later));
+    }
+
+    #[test]
+    fn login_alert_tracker_caps_unique_sources_and_expires_old_entries() {
+        let settings = LoginAlertSettings { failure: true, threshold: 1, ..Default::default() };
+        let alerts = LoginAlerts::new();
+        let now = Instant::now();
+        for i in 0..MAX_FAILURE_IPS {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::from(i as u32));
+            assert!(alerts.should_notify(settings, ip, false, now));
+        }
+        let new_ip = "192.0.2.1".parse().unwrap();
+        assert!(!alerts.should_notify(settings, new_ip, false, now));
+        assert_eq!(alerts.failures.lock().unwrap().len(), MAX_FAILURE_IPS);
+        assert!(alerts.should_notify(settings, new_ip, false, now + LOGIN_FAILURE_WINDOW));
+        assert_eq!(alerts.failures.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn previews_regular_and_retry_crons_in_the_service_timezone() {
