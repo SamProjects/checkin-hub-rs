@@ -307,13 +307,22 @@ impl Database {
     }
 
     fn map_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<DbTask> {
+        let task_type: String = r.get(3)?;
         let args_json: String = r.get(6)?;
-        let args: Vec<String> = serde_json::from_str(&args_json).unwrap_or_default();
+        let args = match serde_json::from_str(&args_json) {
+            Ok(args) => args,
+            Err(error) if task_type == "backup" => {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    6, rusqlite::types::Type::Text, Box::new(error),
+                ));
+            }
+            Err(_) => Vec::new(),
+        };
         Ok(DbTask {
             id: r.get(0)?,
             name: r.get(1)?,
             enabled: r.get::<_, i64>(2)? != 0,
-            task_type: r.get(3)?,
+            task_type,
             plugin: r.get(4)?,
             command: r.get(5)?,
             args,
@@ -388,6 +397,11 @@ impl Database {
             )?;
             Ok(id)
         } else {
+            let conflict: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE name=?1 AND (task_type='backup' OR ?2='backup'))",
+                params![name, task_type], |r| r.get(0),
+            )?;
+            anyhow::ensure!(!conflict, "备份任务名称不能与现有任务重复");
             let now = Utc::now().to_rfc3339();
             conn.execute(
                 "INSERT INTO tasks (name, enabled, task_type, plugin, command, args_json, cron, jitter_secs, jitter_unit, timeout_secs, labels, subscription_name, created_at, retry_cron, max_retries, notify_success, notify_failure)
@@ -414,6 +428,7 @@ impl Database {
         labels: &str,
         subscription_name: Option<&str>,
     ) -> Result<i64> {
+        anyhow::ensure!(task_type != "backup", "订阅不能创建内置备份任务");
         let plugin = plugin.context("订阅任务必须指定插件")?;
         let subscription = subscription_name.context("订阅任务必须指定来源")?;
         let mut conn = self.conn.lock().unwrap();

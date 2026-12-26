@@ -1,13 +1,14 @@
 use crate::config::AppConfig;
 use crate::db::{Database, DbTask};
 use crate::notify::Notifier;
-use crate::runner::{execute_task, format_notification, has_security_alert};
+use crate::runner::{execute_task, format_notification, has_security_alert, CheckinResult};
 use crate::store::KvStore;
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use cron::Schedule;
 use rand::Rng;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -114,6 +115,36 @@ fn next_retry(
         .map(|next| next.to_rfc3339())
 }
 
+pub(crate) async fn execute_saved_task(
+    task: &DbTask,
+    config: &AppConfig,
+    config_path: &Path,
+    db: &Database,
+    store: &KvStore,
+    attempt: Option<i64>,
+) -> Result<Vec<CheckinResult>> {
+    if task.task_type != "backup" {
+        let env_map = db.enabled_env_map().unwrap_or_default();
+        return execute_task(
+            &task.to_task_config(config),
+            &config.global,
+            store,
+            &env_map,
+        )
+        .await;
+    }
+
+    let result = async {
+        anyhow::ensure!(
+            task.plugin.is_none() && task.command.is_none() && task.subscription_name.is_none(),
+            "备份任务配置无效"
+        );
+        crate::cloud_backup::run(task, config_path, config, db, attempt).await
+    }
+    .await;
+    Ok(vec![CheckinResult::backup(result)])
+}
+
 async fn run_scheduled(
     config: Arc<AppConfig>,
     db: Database,
@@ -122,6 +153,7 @@ async fn run_scheduled(
     task: DbTask,
     slot: ScheduledRun,
     _reservation: Reservation,
+    config_path: Arc<PathBuf>,
 ) -> Result<()> {
     if matches!(slot, ScheduledRun::Regular { .. }) && task.jitter_secs > 0 {
         let jitter = rand::thread_rng().gen_range(0..=task.jitter_secs as u64);
@@ -178,11 +210,9 @@ async fn run_scheduled(
         return Ok(());
     };
 
-    let task_cfg = task.to_task_config(&config);
-    let env_map = db.enabled_env_map().unwrap_or_default();
     let started = Instant::now();
     let (ok, security_alert, title, body) =
-        match execute_task(&task_cfg, &config.global, &store, &env_map).await {
+        match execute_saved_task(&task, &config, &config_path, &db, &store, Some(count)).await {
             Ok(results) => {
                 let ok = results.iter().all(|result| result.ok);
                 let (title, body) = format_notification(&task.name, &results);
@@ -246,7 +276,7 @@ pub async fn run_daemon(
 
     // Start Web UI server in background
     let web_state = crate::web::WebState {
-        config_path,
+        config_path: config_path.clone(),
         setup_code: crate::web::setup_code(&db, &config.global.data_dir)?,
         db: db.clone(),
         store: store.clone(),
@@ -255,6 +285,8 @@ pub async fn run_daemon(
     let subscriptions_handle = tokio::spawn(sync_subscriptions(web_state.clone()));
     let update_handle = tokio::spawn(crate::web::check_automatic_updates(web_state.clone()));
     let server = crate::web::serve(web_state, &host, port);
+
+    let config_path = Arc::new(config_path);
 
     // Keep a single next occurrence per task. A wake-up can coalesce missed
     // ticks, but a refresh must not replay a tick already dispatched.
@@ -368,10 +400,11 @@ pub async fn run_daemon(
                 let db = db.clone();
                 let store = store.clone();
                 let config = Arc::clone(&config);
+                let config_path = Arc::clone(&config_path);
                 let id = *id;
                 tokio::spawn(async move {
                     if let Err(err) =
-                        run_scheduled(config, db, store, tz, task, slot, reservation).await
+                        run_scheduled(config, db, store, tz, task, slot, reservation, config_path).await
                     {
                         warn!(task_id = id, %err, "scheduled task state update failed");
                     }

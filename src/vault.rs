@@ -206,3 +206,12 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+pub fn verify_backup(db: &Connection, dir: &Path) -> Result<()> {
+    register(db, Arc::new(load_key(&dir.join("secrets.key"), true)?))?;
+    let proof: String = db.query_row(
+        "SELECT unseal(scope,proof) FROM vault_version LIMIT 1", [], |row| row.get(0),
+    )?;
+    ensure!(proof == "checkin-v1", "密钥与数据库不匹配");
+    Ok(())
+}

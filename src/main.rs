@@ -1,4 +1,5 @@
 mod backup;
+mod cloud_backup;
 mod config;
 mod update_policy;
 mod db;
@@ -83,6 +84,19 @@ enum Commands {
     /// Back up existing data before a managed reinstallation
     #[command(hide = true)]
     BackupBeforeInstall,
+    /// Generate a cloud backup encryption identity and print its public recipient
+    BackupKeygen { key: PathBuf },
+    /// Decrypt an encrypted backup into a tar.gz archive
+    BackupDecrypt { key: PathBuf, input: PathBuf, output: PathBuf },
+    /// Verify and recover a scheduled backup into a new private directory
+    BackupRestore {
+        input: PathBuf,
+        output: PathBuf,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        sha256: Option<String>,
+    },
     /// Generate a starter config.toml in the current directory
     Init,
 }
@@ -182,6 +196,16 @@ async fn run(cli: Cli, command: Commands) -> Result<()> {
         .init();
 
     match command {
+        Commands::BackupRestore { input, output, key, sha256 } => {
+            cloud_backup::restore(&input, &output, key.as_deref(), sha256.as_deref())
+        }
+        Commands::BackupKeygen { key } => {
+            println!("{}", cloud_backup::keygen(&key)?);
+            Ok(())
+        }
+        Commands::BackupDecrypt { key, input, output } => {
+            cloud_backup::decrypt(&key, &input, &output)
+        }
         Commands::BackupBeforeInstall => tokio::task::spawn_blocking(move || {
             let cfg = load_or_default_config(&cli.config)?;
             let data = &cfg.global.data_dir;
@@ -219,7 +243,6 @@ async fn run(cli: Cli, command: Commands) -> Result<()> {
             let db = Database::open(&cfg.global.data_dir)?;
             db.seed_from_config(&cfg)?;
             let kv = KvStore::open(&cfg.global.data_dir)?;
-            let env_map = db.enabled_env_map().unwrap_or_default();
             let notify_cfg = db.get_notify_config(&cfg.notify);
             let notifier = Notifier::new(notify_cfg);
 
@@ -237,9 +260,8 @@ async fn run(cli: Cli, command: Commands) -> Result<()> {
             }
 
             for dt in targets {
-                let tcfg = dt.to_task_config(&cfg);
                 let started = Instant::now();
-                let results = runner::execute_task(&tcfg, &cfg.global, &kv, &env_map).await?;
+                let results = scheduler::execute_saved_task(&dt, &cfg, &cli.config, &db, &kv, None).await?;
                 let dur_ms = started.elapsed().as_millis() as i64;
                 let all_ok = results.iter().all(|r| r.ok);
                 let (title, body) = runner::format_notification(&dt.name, &results);

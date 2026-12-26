@@ -2,7 +2,7 @@ use crate::config::{AppConfig, NotifyConfig};
 use crate::db::Database;
 use crate::notify::Notifier;
 use crate::plugin_mgr;
-use crate::runner::{execute_task, format_notification};
+use crate::runner::format_notification;
 use crate::store::KvStore;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
@@ -167,6 +167,7 @@ pub fn build_router(state: WebState) -> Router {
         .route("/api/auth/alerts", get(get_login_alerts).post(save_login_alerts))
         // Protected API endpoints
         .route("/api/dashboard", get(get_dashboard))
+        .route("/api/backups", get(backups).post(change_backup_store))
         .route("/api/cron/preview", post(preview_cron))
         .route("/api/tasks", get(list_tasks).post(create_task))
         .route("/api/tasks/{id}", put(update_task).delete(delete_task))
@@ -748,14 +749,47 @@ fn default_timeout() -> i64 {
     60
 }
 
-fn validate_task(config: &AppConfig, task: &TaskPayload, args: &[String]) -> Result<(), Response> {
+fn validate_task(
+    db: &Database,
+    config: &AppConfig,
+    task: &TaskPayload,
+    args: &[String],
+) -> Result<(), Response> {
     match task.task_type.as_str() {
+        "backup" => {
+            if task.plugin.is_none() && task.command.is_none() && task.subscription_name.is_none() {
+                crate::cloud_backup::validate(db, args).map_err(|err| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": err.to_string()})),
+                    )
+                        .into_response()
+                })
+            } else {
+                Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "内置备份任务不能绑定插件、命令或订阅"
+                    })),
+                )
+                    .into_response())
+            }
+        }
+
         "js" if task.command.is_none() => Ok(()),
-        "exec" if task.plugin.is_none()
-            && config.permits_exec(&task.name, task.command.as_deref(), args) => Ok(()),
-        _ => Err((StatusCode::FORBIDDEN, Json(json!({
-            "error": "请在本机 config.toml 启用同名外部任务，绝对命令路径及参数必须一致"
-        }))).into_response()),
+        "exec"
+            if task.plugin.is_none()
+                && config.permits_exec(&task.name, task.command.as_deref(), args) =>
+        {
+            Ok(())
+        }
+        _ => Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "请在本机 config.toml 启用同名外部任务，绝对命令路径及参数必须一致"
+            })),
+        )
+            .into_response()),
     }
 }
 
@@ -849,7 +883,7 @@ async fn create_task(
         )
             .into_response();
     }
-    if let Err(response) = validate_task(&st.config, &body, body.args.as_deref().unwrap_or_default()) {
+    if let Err(response) = validate_task(&st.db, &st.config, &body, body.args.as_deref().unwrap_or_default()) {
         return response;
     }
     let (retry_cron, max_retries) = match task_retry_settings(&body, None) {
@@ -911,7 +945,12 @@ async fn update_task(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    if let Err(response) = validate_task(&st.config, &body, body.args.as_deref().unwrap_or(&previous.args)) {
+    if body.task_type == "backup" && previous.subscription_name.is_some() {
+        return (StatusCode::BAD_REQUEST, Json(json!({
+            "error": "订阅任务不能转为内置备份任务"
+        }))).into_response();
+    }
+    if let Err(response) = validate_task(&st.db, &st.config, &body, body.args.as_deref().unwrap_or(&previous.args)) {
         return response;
     }
     let (retry_cron, max_retries) = match task_retry_settings(&body, Some((&previous.retry_cron, previous.max_retries))) {
@@ -1006,10 +1045,10 @@ async fn run_reserved_task(st: WebState, id: i64) -> Response {
         )
             .into_response();
     };
-    let task_cfg = db_task.to_task_config(&st.config);
-    let env_map = st.db.enabled_env_map().unwrap_or_default();
     let started = Instant::now();
-    match execute_task(&task_cfg, &st.config.global, &st.store, &env_map).await {
+    match crate::scheduler::execute_saved_task(
+        &db_task, &st.config, &st.config_path, &st.db, &st.store, None,
+    ).await {
         Ok(results) => {
             let dur_ms = started.elapsed().as_millis() as i64;
             let all_ok = results.iter().all(|r| r.ok);
@@ -2396,10 +2435,10 @@ async fn get_update_status(State(st): State<WebState>, headers: HeaderMap) -> Re
 }
 
 #[derive(Deserialize, Serialize)]
-struct UpdatePolicy {
+pub(crate) struct UpdatePolicy {
     enabled: bool,
-    mode: String,
-    keep: u32,
+    pub(crate) mode: String,
+    pub(crate) keep: u32,
 }
 
 impl Default for UpdatePolicy {
@@ -2422,7 +2461,7 @@ impl UpdatePolicy {
     }
 }
 
-fn load_update_policy(db: &Database) -> anyhow::Result<UpdatePolicy> {
+pub(crate) fn load_update_policy(db: &Database) -> anyhow::Result<UpdatePolicy> {
     let Some(value) = db.get_setting("update_policy")? else {
         return Ok(UpdatePolicy::default());
     };
@@ -2517,9 +2556,34 @@ async fn backup_and_queue(st: &WebState, policy: UpdatePolicy, latest: &str) -> 
     let plugins = st.config.global.plugins_dir.clone();
     tokio::task::spawn_blocking(move || {
         crate::backup::create(&config, &data, &plugins, &policy.mode, policy.keep)?;
-        publish_update(&approved)
+        Ok::<_, anyhow::Error>(())
     })
     .await??;
+    for task in st
+        .db
+        .list_tasks()?
+        .into_iter()
+        .filter(|t| t.enabled && t.task_type == "backup")
+    {
+        if crate::cloud_backup::plan(&task.args)?.before_update {
+            let result =
+                crate::cloud_backup::run(&task, &st.config_path, &st.config, &st.db, None).await;
+            let msg = match &result {
+                Ok(s) => s.clone(),
+                Err(e) => e.to_string(),
+            };
+            st.db.record_run(
+                Some(task.id),
+                &task.name,
+                result.is_ok(),
+                0,
+                "升级前附加备份",
+                &msg,
+            )?;
+            result?;
+        }
+    }
+    publish_update(&approved)?;
     Ok(())
 }
 
@@ -3399,5 +3463,106 @@ mod tests {
         assert!(verify_auth(&db, &headers).is_err());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+async fn backups(State(st): State<WebState>, headers: HeaderMap) -> Response {
+    if let Err(err) = verify_auth(&st.db, &headers) {
+        return err.into_response();
+    }
+    match crate::cloud_backup::overview(&st.db) {
+        Ok(v) => Json(v).into_response(),
+        Err(_) => update_error(StatusCode::INTERNAL_SERVER_ERROR, "无法读取备份设置"),
+    }
+}
+
+#[derive(Deserialize)]
+struct BackupChange {
+    password: String,
+    action: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    recipient: String,
+    #[serde(default)]
+    account: crate::cloud_backup::Store,
+}
+async fn change_backup_store(
+    State(st): State<WebState>,
+    Extension(alerts): Extension<LoginAlerts>,
+    peer: Option<Extension<IpAddr>>,
+    headers: HeaderMap,
+    Json(change): Json<BackupChange>,
+) -> Response {
+    let _auth = AUTH_LOCK.lock().await;
+    let user = match verify_auth(&st.db, &headers) {
+        Ok(u) => u,
+        Err(e) => return e.into_response(),
+    };
+    let ip = peer.map(|p| p.0);
+    if LoginAlertSettings::load(&st.db).lock_enabled
+        && ip
+            .and_then(|p| alerts.retry_after(p, Instant::now()))
+            .is_some()
+    {
+        return update_error(StatusCode::TOO_MANY_REQUESTS, "请在登录锁定解除后重试");
+    }
+    let hash = st
+        .db
+        .get_setting("auth_password_hash")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let valid = match hash.split(':').collect::<Vec<_>>().as_slice() {
+        ["pbkdf2", salt, _] => derive_password(change.password, salt.to_string())
+            .await
+            .is_some_and(|h| h == hash),
+        _ => false,
+    };
+    if !valid {
+        alerts.record(&st, ip, &user, false);
+        return update_error(StatusCode::FORBIDDEN, "请核对管理员密码，旧账户请重新登录");
+    }
+    drop(_auth);
+    let Ok(_lock) = crate::cloud_backup::LOCK.try_lock() else {
+        return update_error(StatusCode::CONFLICT, "备份处理中，请稍后再试");
+    };
+    if let Err(err) = verify_auth(&st.db, &headers) {
+        return err.into_response();
+    }
+    if change.action == "download" {
+        return match crate::cloud_backup::download(&st.db, &st.config.global.data_dir, &change.id)
+            .await
+        {
+            Ok(file) => {
+                let reader = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
+                tracing::info!("管理员下载备份");
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/octet-stream"),
+                        (header::CACHE_CONTROL, "no-store"),
+                        (header::CONTENT_DISPOSITION, "attachment"),
+                    ],
+                    axum::body::Body::from_stream(reader),
+                )
+                    .into_response()
+            }
+            Err(_) => update_error(StatusCode::BAD_REQUEST, "无法读取备份或文件校验失败"),
+        };
+    }
+    let result = crate::cloud_backup::change(
+        &st.db,
+        &change.action,
+        &change.id,
+        change.account,
+        change.recipient,
+    )
+    .await;
+    match result {
+        Ok(()) => {
+            tracing::info!(action=%change.action,"备份存储操作完成");
+            Json(json!({"ok":true})).into_response()
+        }
+        Err(e) => update_error(StatusCode::BAD_REQUEST, &e.to_string()),
     }
 }

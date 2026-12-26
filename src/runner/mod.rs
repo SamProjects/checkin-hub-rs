@@ -20,6 +20,22 @@ pub struct CheckinResult {
     security_alert: bool,
 }
 
+impl CheckinResult {
+    pub(crate) fn backup(result: Result<String>) -> Self {
+        let (ok, summary) = match result {
+            Ok(summary) => (true, summary),
+            Err(error) => (false, error.to_string()),
+        };
+        Self {
+            account: "备份".into(),
+            ok,
+            summary,
+            details: None,
+            security_alert: false,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SecurityAlert(&'static str);
 

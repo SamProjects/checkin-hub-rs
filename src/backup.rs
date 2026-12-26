@@ -67,7 +67,7 @@ fn validate_ancestors(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn secure_open(path: &Path) -> Result<File> {
+pub(crate) fn secure_open(path: &Path) -> Result<File> {
     let expected = validate_path(path, false)?;
     let mut options = OpenOptions::new();
     options.read(true);
@@ -170,7 +170,7 @@ fn append_tree<W: io::Write>(
         let file_name = child.file_name();
         let entry_name = name.join(&file_name);
         let kind = child.file_type()?;
-        if source == backups {
+        if source == backups || (path == data_root && file_name == "task-backups") {
             continue;
         }
         ensure!(!kind.is_symlink(), "备份拒绝符号链接：{}", source.display());
@@ -461,4 +461,138 @@ mod tests {
         assert_eq!(fs::read_dir(fixture.data.join(BACKUPS))?.count(), 0);
         Ok(())
     }
+}
+
+/// Scheduled archives and updater archives have independent retention domains.
+pub(crate) fn private_path(base: &Path, relative: &str) -> Result<PathBuf> {
+    validate_ancestors(base)?;
+    validate_path(base, true)?;
+    let mut dir = base.to_owned();
+    for part in std::iter::once("task-backups").chain(relative.split('/').filter(|s| !s.is_empty()))
+    {
+        ensure!(
+            matches!(
+                Path::new(part).components().next(),
+                Some(std::path::Component::Normal(_))
+            ) && !part.contains(['\\', ':']),
+            "非法目录"
+        );
+        dir.push(part);
+        match private_directory(&dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
+        }
+        let _meta = validate_path(&dir, true)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                _meta.mode() & 0o077 == 0 && _meta.uid() == unsafe { libc::geteuid() },
+                "备份目录权限须为 0700"
+            );
+        }
+    }
+    Ok(dir)
+}
+
+pub(crate) fn scheduled(
+    config: &Path,
+    data: &Path,
+    plugins: &Path,
+    dir: &Path,
+    modules: &[String],
+    level: u32,
+) -> Result<()> {
+    let _guard = BACKUP_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("备份锁异常"))?;
+    let has = |k: &str| modules.iter().any(|s| s == k);
+    let mut archive = Builder::new(GzEncoder::new(
+        File::create(dir.join("snapshot.tar.gz"))?,
+        Compression::new(level),
+    ));
+    let manifest = serde_json::to_vec(
+        &serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"modules":modules,"created":chrono::Utc::now().to_rfc3339()}),
+    )?;
+    let mut h = Header::new_gnu();
+    h.set_size(manifest.len() as u64);
+    h.set_mode(0o600);
+    archive.append_data(&mut h, "manifest.json", &manifest[..])?;
+    if has("config") {
+        validate_ancestors(config)?;
+        append_file(&mut archive, config, Path::new("config.toml"))?;
+    }
+    if modules
+        .iter()
+        .any(|s| !matches!(s.as_str(), "config" | "plugins"))
+    {
+        let snapshot = dir.join(DATABASE);
+        snapshot_database(&data.join(DATABASE), &snapshot)?;
+        {
+            let db = Connection::open(&snapshot)?;
+            db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON; PRAGMA cache_size=-256; BEGIN;")?;
+            for (table, key) in [
+                ("tasks", "tasks"),
+                ("env_vars", "env"),
+                ("plugin_kv", "cache"),
+                ("subscriptions", "subscriptions"),
+                ("subscription_script_grants", "subscriptions"),
+                ("subscription_script_history", "subscriptions"),
+                ("subscription_legacy_grants", "subscriptions"),
+                ("subscription_pending_review", "subscriptions"),
+                ("login_logs", "login_logs"),
+                ("run_logs", "logs"),
+            ] {
+                if !has(key)
+                    && db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                        [table],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                {
+                    db.execute(&format!("DELETE FROM {table}"), [])?;
+                }
+            }
+            db.execute("DELETE FROM settings WHERE NOT ((?1 AND key IN ('auth_username','auth_password_hash','auth_login_alerts')) OR (?2 AND key='notify') OR (?3 AND key IN ('github_proxy','update_policy')))",rusqlite::params![has("admin"),has("notify"),has("config")])?;
+            db.execute_batch("COMMIT; VACUUM;")?;
+            ensure!(
+                db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? == "ok",
+                "数据库快照验证失败"
+            );
+        }
+        ensure!(
+            validate_path(&data.join(SECRETS), false)?.len() == 32,
+            "缺少恢复密钥"
+        );
+        append_directory(&mut archive, Path::new("data"))?;
+        append_file(&mut archive, &snapshot, Path::new("data/checkin.db"))?;
+        append_file(
+            &mut archive,
+            &data.join(SECRETS),
+            Path::new("data/secrets.key"),
+        )?;
+        fs::remove_file(snapshot)?;
+    }
+    if has("plugins") {
+        validate_ancestors(plugins)?;
+        validate_path(plugins, true)?;
+        let plugins = plugins.canonicalize()?;
+        let data = data.canonicalize()?;
+        ensure!(
+            !data.starts_with(&plugins)
+                && !plugins.starts_with(data.join("task-backups"))
+                && !plugins.starts_with(data.join(BACKUPS)),
+            "插件目录与备份目录重叠"
+        );
+        append_tree(
+            &mut archive,
+            &plugins,
+            Path::new("plugins"),
+            &data,
+            dir,
+            &data.join(BACKUPS),
+        )?;
+    }
+    archive.into_inner()?.finish()?.sync_all()?;
+    Ok(())
 }
