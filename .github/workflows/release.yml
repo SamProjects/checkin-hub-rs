@@ -99,6 +99,8 @@ jobs:
           fi
           cp config.example.toml README.md dist/
           cp -r plugins dist/
+          mkdir -p dist/docs
+          cp docs/cloud-backup.md dist/docs/
           cat << 'EOF' > dist/start.sh
           #!/bin/sh
           cd "$(dirname "$0")"
@@ -121,6 +123,8 @@ jobs:
           cp target/${{ matrix.target }}/release/checkin-hub-rs.exe dist/
           cp config.example.toml README.md dist/
           cp -r plugins dist/
+          mkdir -p dist/docs
+          cp docs/cloud-backup.md dist/docs/
           printf '@echo off\r\nchcp 65001 >nul\r\nif not exist config.toml (\r\n  copy config.example.toml config.toml >nul\r\n  echo 已初始化 config.toml\r\n)\r\necho Starting checkin-hub-rs ...\r\ncheckin-hub-rs.exe -c config.toml daemon\r\npause\r\n' > dist/start.bat
           (cd dist && zip -rq ../checkin-hub-rs-${{ matrix.target }}.zip .)
 

@@ -1,0 +1,508 @@
+import { useEffect, useState } from "react";
+import { api, getAuthToken } from "./api";
+import { Database, Cloud, RefreshCw } from "lucide-react";
+
+const modules: Record<string, string> = {
+  config: "配置文件与更新策略",
+  env: "环境变量",
+  tasks: "定时任务",
+  plugins: "插件代码",
+  cache: "插件缓存",
+  subscriptions: "订阅与授权",
+  notify: "通知渠道",
+  admin: "管理员与登录策略",
+  logs: "执行日志",
+  login_logs: "登录日志",
+};
+const providers: Record<string, string> = {
+  webdav: "WebDAV",
+  google: "Google Drive",
+  onedrive: "OneDrive",
+  s3: "S3 / R2 / MinIO",
+  oss: "阿里云 OSS",
+  cos: "腾讯云 COS",
+};
+type Account = { name: string; id: string; kind: string };
+type Target = { id: string; path: string; keep: number };
+type Plan = {
+  before_update?: boolean;
+  modules: string[];
+  targets: Target[];
+  level: number;
+  encrypt_local: boolean;
+};
+type Status = {
+  recipient: string;
+  accounts: Account[];
+  history: {
+    task: string;
+    record: {
+      target: string;
+      name: string;
+      folder: string;
+      stamp: string;
+      sha: string;
+      size: number;
+    };
+  }[];
+};
+const local = { id: "local", kind: "local", name: "本地存储" };
+const recommended = Object.keys(modules).filter((k) => !k.includes("logs"));
+export function initialPlan(task: any): Plan {
+  if (task?.task_type === "backup") {
+    try {
+      const plan = JSON.parse(task.args[0]);
+      if (Array.isArray(plan?.targets) && Array.isArray(plan?.modules))
+        return plan;
+    } catch {
+      /* allow an invalid plan to be replaced */
+    }
+  }
+  return {
+    modules: recommended,
+    targets: [{ id: "local", path: "daily", keep: 7 }],
+    level: 6,
+    encrypt_local: false,
+  };
+}
+export function BackupEditor({
+  plan: p,
+  change,
+}: {
+  plan: Plan;
+  change: (p: Plan) => void;
+}) {
+  const [status, set] = useState<Status>();
+  const [error, fail] = useState("");
+  useEffect(() => {
+    api<Status>("/api/backups")
+      .then(set)
+      .catch((e) => fail(e.message));
+  }, []);
+  const targets = [local, ...(status?.accounts || [])];
+  if (status)
+    for (const t of p.targets)
+      if (!targets.some((a) => a.id === t.id))
+        targets.push({
+          id: t.id,
+          kind: "missing",
+          name: "原账户不可用，请取消勾选后重新绑定",
+        });
+  const patch = (id: string, delta: Partial<Target>) =>
+    change({
+      ...p,
+      targets: p.targets.map((t) => (t.id === id ? { ...t, ...delta } : t)),
+    });
+  return (
+    <div className="backup-ui">
+      <div className="backup-line">
+        <b>备份内容 · {p.modules.length} 项</b>
+        <button
+          type="button"
+          className="btn sm"
+          onClick={() => change({ ...p, modules: recommended })}
+        >
+          推荐
+        </button>
+        <button
+          type="button"
+          className="btn sm"
+          onClick={() => change({ ...p, modules: Object.keys(modules) })}
+        >
+          全选
+        </button>
+      </div>
+      <div className="backup-grid">
+        {Object.entries(modules).map(([id, label]) => (
+          <label key={id}>
+            <input
+              type="checkbox"
+              checked={p.modules.includes(id)}
+              onChange={(e) =>
+                change({
+                  ...p,
+                  modules: e.target.checked
+                    ? [...p.modules, id]
+                    : p.modules.filter((k) => k !== id),
+                })
+              }
+            />{" "}
+            {label}
+          </label>
+        ))}
+      </div>
+      <small>
+        配置文件按原文保存，可能包含账号与凭证。单独恢复任务时还需对应插件和环境变量。
+      </small>
+      <div className="field">
+        <label>压缩等级</label>
+        <select
+          value={p.level}
+          onChange={(e) => change({ ...p, level: +e.target.value })}
+        >
+          <option value="1">快速 · 节省 CPU</option>
+          <option value="6">均衡</option>
+          <option value="9">最高压缩率</option>
+        </select>
+      </div>
+      <b>备份目标 · 可多选</b>
+      {targets.map((a) => {
+        const t = p.targets.find((t) => t.id === a.id);
+        return (
+          <div className="backup-box" key={a.id}>
+            <label>
+              <input
+                type="checkbox"
+                checked={!!t}
+                onChange={(e) =>
+                  change({
+                    ...p,
+                    targets: e.target.checked
+                      ? [...p.targets, { id: a.id, path: "", keep: 7 }]
+                      : p.targets.filter((v) => v.id !== a.id),
+                  })
+                }
+              />{" "}
+              {a.name} {providers[a.kind]}
+            </label>
+            {t && (
+              <>
+                <div className="backup-path">
+                  <label>
+                    {a.kind === "google" ? "文件夹 ID" : "相对目录"}
+                    <input
+                      type="text"
+                      value={t.path}
+                      placeholder="留空使用根目录"
+                      onChange={(e) => patch(a.id, { path: e.target.value })}
+                    />
+                  </label>
+                  <label>
+                    保留份数
+                    <input
+                      required
+                      type="number"
+                      min="1"
+                      max="365"
+                      value={t.keep || ""}
+                      onChange={(e) => patch(a.id, { keep: +e.target.value })}
+                    />
+                  </label>
+                </div>
+                {a.id === "local" && (
+                  <>
+                    <small>
+                      保存到数据目录下的
+                      task-backups/。未加密的归档可能包含数据库密钥。
+                    </small>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={p.encrypt_local}
+                        onChange={(e) =>
+                          change({ ...p, encrypt_local: e.target.checked })
+                        }
+                      />{" "}
+                      本地副本也加密
+                    </label>
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        );
+      })}
+      <label>
+        <input
+          type="checkbox"
+          checked={!!p.before_update}
+          onChange={(e) => change({ ...p, before_update: e.target.checked })}
+        />{" "}
+        面板升级前额外执行此任务
+      </label>
+      {p.before_update && (
+        <small>
+          任务启用且包含云端目标时生效。附加备份失败将阻止本次升级，系统仍保留完整本地升级备份。
+        </small>
+      )}
+      {error && <p role="alert">{error}</p>}
+      <small>
+        在「通知与设置 →
+        备份存储」添加账户和公钥。云端强制加密。先在网盘创建目标目录。
+      </small>
+      {status &&
+        !status.recipient &&
+        p.targets.some((t) => t.id !== "local" || p.encrypt_local) && (
+          <p className="security-alert">尚未设置恢复公钥，无法加密。</p>
+        )}
+    </div>
+  );
+}
+
+export function BackupSettings() {
+  const [s, set] = useState<Status>();
+  const [msg, show] = useState("");
+  const [busy, wait] = useState(false);
+  const [key, setKey] = useState("");
+  const [password, pass] = useState("");
+  const [form, edit] = useState<Record<string, string>>({ kind: "webdav" });
+  const load = () =>
+    api<Status>("/api/backups")
+      .then((v) => {
+        set(v);
+        setKey(v.recipient);
+      })
+      .catch((e) => show(e.message));
+  useEffect(() => {
+    void load();
+  }, []);
+  async function download(id: string) {
+    if (!password) {
+      show("请先在本页上方输入管理员密码");
+      return;
+    }
+    wait(true);
+    show("正在读取并校验文件…");
+    try {
+      const res = await fetch("/api/backups", {
+        method: "POST",
+        redirect: "error",
+        mode: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + getAuthToken(),
+        },
+        body: JSON.stringify({ action: "download", password, id }),
+      });
+      if (!res.ok) throw Error((await res.json()).error || "下载失败");
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = id;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      show("校验通过，已开始下载");
+    } catch (e: any) {
+      show(e.message);
+    } finally {
+      wait(false);
+      pass("");
+    }
+  }
+  async function send(action: string, extra: object) {
+    if (!password) {
+      show("请先输入管理员密码");
+      return;
+    }
+    wait(true);
+    show("正在处理…");
+    try {
+      await api("/api/backups", {
+        method: "POST",
+        body: JSON.stringify({ action, password, ...extra }),
+      });
+      if (action === "add") edit({ kind: form.kind });
+      show(
+        action === "test" ? "连接成功，写入权限请用备份任务验证" : "操作已完成",
+      );
+      await load();
+    } catch (e: any) {
+      show(e.message);
+    } finally {
+      wait(false);
+      pass("");
+    }
+  }
+  const oauth = ["google", "onedrive"].includes(form.kind);
+  const bucket = ["oss", "cos", "s3"].includes(form.kind);
+  const input = (id: string, label: string, secret = false) => (
+    <label>
+      {label}
+      <input
+        required
+        type={secret ? "password" : "text"}
+        autoComplete="off"
+        value={form[id] || ""}
+        onChange={(e) => edit({ ...form, [id]: e.target.value })}
+      />
+    </label>
+  );
+  return (
+    <div className="backup-ui">
+      <section className="card">
+        <h3 className="card-title">备份存储</h3>
+        <p>
+          在定时任务中选择「系统备份」，可为每个目标指定目录和保留份数。云端只接收加密文件。
+        </p>
+        <label>
+          管理员密码（每次修改或测试后清空）
+          <input
+            type="password"
+            value={password}
+            autoComplete="current-password"
+            onChange={(e) => pass(e.target.value)}
+          />
+        </label>
+        <p role="status">{msg}</p>
+        <b>恢复公钥</b>
+        <p>
+          在可信设备上运行{" "}
+          <code>checkin-hub-rs backup-keygen recovery.key</code>
+          。离线保存私钥，只粘贴输出的公钥。更换公钥后仍需旧私钥恢复旧备份。
+        </p>
+        <input
+          aria-label="恢复公钥"
+          type="text"
+          placeholder="age1…"
+          value={key}
+          onChange={(e) => setKey(e.target.value)}
+        />
+        <button
+          className="btn"
+          disabled={busy || !key || s?.recipient === key}
+          onClick={() => send("key", { recipient: key.trim() })}
+        >
+          保存公钥
+        </button>
+      </section>
+      <section className="card">
+        <h3 className="card-title">
+          <Cloud size={17} /> 云端账户
+        </h3>
+        {s?.accounts.map((a) => (
+          <div className="backup-line" key={a.id}>
+            <b>
+              {a.name} · {providers[a.kind]}
+            </b>
+            <button
+              className="btn sm"
+              disabled={busy}
+              onClick={() => send("test", { id: a.id })}
+            >
+              测试连接
+            </button>
+            <button
+              className="btn sm"
+              disabled={busy}
+              onClick={() =>
+                confirm("移除账户？云端文件将保留。") &&
+                send("delete", { id: a.id })
+              }
+            >
+              移除
+            </button>
+          </div>
+        ))}
+        <details>
+          <summary>＋ 添加存储账户</summary>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void send("add", { account: form });
+            }}
+          >
+            <label>
+              存储服务
+              <select
+                value={form.kind}
+                onChange={(e) => edit({ kind: e.target.value })}
+              >
+                {Object.entries(providers).map(([k, v]) => (
+                  <option value={k} key={k}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {input("name", "账户别名")}
+            {!oauth &&
+              input(
+                "endpoint",
+                bucket
+                  ? form.kind === "s3"
+                    ? "HTTPS 服务地址（不含桶名）"
+                    : "HTTPS 桶地址（含桶名）"
+                  : "WebDAV HTTPS 根地址",
+              )}
+            {bucket && input("bucket", "存储桶")}
+            {form.kind === "s3" && input("region", "Region（R2 填 auto）")}
+            {input(
+              "user",
+              oauth
+                ? "Client ID"
+                : bucket
+                  ? "Access Key ID / Secret ID"
+                  : "用户名",
+            )}
+            {form.kind === "onedrive" ? (
+              <label>
+                Client Secret（可选）
+                <input
+                  type="password"
+                  value={form.secret || ""}
+                  onChange={(e) => edit({ ...form, secret: e.target.value })}
+                />
+              </label>
+            ) : (
+              input(
+                "secret",
+                oauth ? "Client Secret" : bucket ? "Secret Key" : "应用密码",
+                true,
+              )
+            )}
+            {oauth && input("token", "OAuth Refresh Token", true)}
+            <button className="btn primary" disabled={busy}>
+              添加账户
+            </button>
+          </form>
+        </details>
+      </section>
+      <section className="card">
+        <div className="backup-line">
+          <b>
+            <Database size={16} /> 备份记录
+          </b>
+          <button className="btn sm" onClick={() => void load()}>
+            <RefreshCw size={13} /> 刷新
+          </button>
+        </div>
+        {!s?.history.length && <p>暂无已保存的任务备份</p>}
+        {s?.history.map(({ task, record: r }) => (
+          <details key={r.name}>
+            <summary>
+              {task} ·{" "}
+              {r.target === "local"
+                ? "本地"
+                : s.accounts.find((a) => a.id === r.target)?.name ||
+                  "已移除账户"}{" "}
+              · {new Date(r.stamp).toLocaleString()} ·{" "}
+              {(r.size / 1024).toFixed(1)} KiB
+            </summary>
+            <p>
+              {r.folder}/{r.name}
+            </p>
+            <small>SHA-256 · {r.sha}</small>
+            <p>
+              <button
+                disabled={busy}
+                className="btn sm"
+                onClick={() => download(r.name)}
+              >
+                校验并下载
+              </button>
+            </p>
+          </details>
+        ))}
+        <p>
+          <a
+            href="https://github.com/SamProjects/checkin-hub-rs/blob/master/docs/cloud-backup.md"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            设置与恢复说明 ↗
+          </a>
+        </p>
+      </section>
+    </div>
+  );
+}

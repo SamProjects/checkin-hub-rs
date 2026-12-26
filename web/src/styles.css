@@ -683,3 +683,17 @@ pre.log-pre {
   margin: 0 0 6px;
   padding-inline-start: 24px;
 }
+
+.backup-ui {display:grid;gap:14px;min-width:0;overflow-wrap:anywhere;font-size:14px;margin-bottom:16px}
+.backup-ui .card,.backup-ui form,.backup-box {display:grid;gap:12px;min-width:0}
+.backup-ui .btn {justify-self:start}
+.backup-ui small,.backup-ui p {color:var(--muted);line-height:1.6;margin:0}
+.backup-ui input:not([type=checkbox]),.backup-ui select {margin-top:5px;width:100%}
+.backup-ui label {display:block;min-width:0}
+.backup-line {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.backup-line b {margin-right:auto}
+.backup-box,.backup-ui details {background:var(--surface-subtle);border-radius:10px;padding:12px}
+.backup-ui summary {cursor:pointer;font-weight:600}
+.backup-ui details[open] summary {margin-bottom:12px}
+.backup-grid,.backup-path {display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(145px,1fr))}
+.backup-path {grid-template-columns:minmax(0,1fr) 96px}

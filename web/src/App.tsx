@@ -1,3 +1,4 @@
+import {BackupEditor,BackupSettings,initialPlan} from "./Backups";
 import React, { useEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
@@ -29,7 +30,7 @@ import {
 import { Modal } from "./Modal";
 
 type TabKey = "dashboard" | "tasks" | "subs" | "envs" | "scripts" | "logs" | "settings";
-type SettingTab = "notify" | "system" | "security" | "loginlogs" | "appearance";
+type SettingTab = "backup" | "notify" | "system" | "security" | "loginlogs" | "appearance";
 
 const GH_PROXY_PRESETS = [
   { label: "直连 (无代理)", value: "" },
@@ -549,6 +550,7 @@ export default function App() {
     const mult = unit === "h" ? 3600 : unit === "m" ? 60 : 1;
     setTaskModal({
       id: t?.id || null,
+      backup: initialPlan(t),
       argsText: (t?.args || []).join("\n"),
       timeout: t?.timeout_secs ?? 60,
       name: t?.name || "",
@@ -582,7 +584,7 @@ export default function App() {
     }
     const payload = {
       name: taskModal.name.trim(),
-      args: taskModal.argsText === "" ? [] : taskModal.argsText.split("\n"),
+      args: taskModal.task_type === "backup" ? [JSON.stringify(taskModal.backup)] : taskModal.argsText === "" ? [] : taskModal.argsText.split("\n"),
       timeout_secs: Number(taskModal.timeout),
       task_type: taskModal.task_type,
       plugin: taskModal.task_type === "js" ? taskModal.plugin.trim() || null : null,
@@ -818,7 +820,7 @@ export default function App() {
                   {visibleTasks.map(t => (
                     <tr key={t.id}>
                       <td><strong>{t.name}</strong> {!t.enabled && <span className="badge neutral">停用</span>}
-                        <small>{[t.plugin || t.command, t.subscription_name, t.labels].filter(Boolean).join(" · ")}</small></td>
+                        <small>{[t.task_type==="backup"?"系统备份":t.plugin || t.command, t.subscription_name, t.labels].filter(Boolean).join(" · ")}</small></td>
                       <td data-label="计划"><span className="mono">{t.cron}</span><small>延迟 {fmtJitter(t.jitter_secs, t.jitter_unit)}</small></td>
                       <td data-label="下次计划">
                         {localTime(t.next_run_at)}
@@ -990,12 +992,14 @@ export default function App() {
               <div className="tabs-bar">
                 <button className={`tab-pill ${settingTab === "notify" ? "active" : ""}`} onClick={() => setSettingTab("notify")}><Bell size={13} style={{ verticalAlign: -2, marginRight: 5 }} />通知设置</button>
                 <button className={`tab-pill ${settingTab === "system" ? "active" : ""}`} onClick={() => setSettingTab("system")}><RefreshCw size={13} style={{ verticalAlign: -2, marginRight: 5 }} />更新与代理</button>
+                <button className={`tab-pill ${settingTab === "backup" ? "active" : ""}`} onClick={() => setSettingTab("backup")}>备份存储</button>
                 <button className={`tab-pill ${settingTab === "security" ? "active" : ""}`} onClick={() => setSettingTab("security")}><Shield size={13} style={{ verticalAlign: -2, marginRight: 5 }} />安全设置</button>
                 <button className={`tab-pill ${settingTab === "loginlogs" ? "active" : ""}`} onClick={() => { setSettingTab("loginlogs"); loadLoginLogs(); }}>登录日志</button>
                 <button className={`tab-pill ${settingTab === "appearance" ? "active" : ""}`} onClick={() => setSettingTab("appearance")}>界面外观</button>
               </div>
             </div>
 
+            {settingTab === "backup" && <BackupSettings />}
             {settingTab === "system" && (
               <div className="grid-2">
                 <div className="card">
@@ -1194,15 +1198,16 @@ export default function App() {
             <div className="field"><label>执行引擎</label>
               <select value={taskModal.task_type} onChange={e => setTaskModal({ ...taskModal, task_type: e.target.value })}>
                 <option value="js">QuickJS 插件 (js)</option>
+                {!taskModal.subscription_name && <option value="backup">系统备份（内置）</option>}
                 <option value="exec">外部程序 (exec)</option>
               </select>
             </div>
-            {taskModal.task_type === "js"
+            {taskModal.task_type === "backup" ? <BackupEditor plan={taskModal.backup} change={backup=>setTaskModal({...taskModal,backup})}/> : taskModal.task_type === "js"
               ? <div className="field"><label>插件名 (plugins/*.js)</label><input type="text" value={taskModal.plugin} onChange={e => setTaskModal({ ...taskModal, plugin: e.target.value })} placeholder="smzdm" /></div>
               : <div className="field"><label>命令路径</label><input type="text" value={taskModal.command} onChange={e => setTaskModal({ ...taskModal, command: e.target.value })} /></div>}
             {taskModal.task_type === "exec" && <div className="field"><label>命令参数（每行一个，须与本机启用的同名 TOML 任务完全一致）</label>
               <textarea value={taskModal.argsText} onChange={e => setTaskModal({...taskModal, argsText: e.target.value})} /></div>}
-            <div className="field"><label>超时（秒）</label><input required type="number" min="1" value={taskModal.timeout} onChange={e => setTaskModal({...taskModal, timeout: e.target.value})} /></div>
+            {taskModal.task_type !== "backup" && <div className="field"><label>超时（秒）</label><input required type="number" min="1" value={taskModal.timeout} onChange={e => setTaskModal({...taskModal, timeout: e.target.value})} /></div>}
             <div className="field">
               <label htmlFor="task-cron">Cron 表达式（5、6 或 7 段）</label>
               <input id="task-cron" type="text" className="mono" value={taskModal.cron}

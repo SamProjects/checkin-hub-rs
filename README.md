@@ -2,6 +2,10 @@
 
 用 Rust 写的轻量签到调度工具，打算用来替代青龙面板，主要跑在 ARMv7 OpenWrt 软路由和 Linux 服务器上。
 
+## 定时备份
+
+在定时任务中选择「系统备份」，按需选择模块和多个本地或云端目标。详见[存储设置、加密与恢复](docs/cloud-backup.md)。
+
 ## Linux 安装与面板升级
 
 OpenWrt 和使用 systemd 的 Linux 可从官方发布页下载对应架构的包。首次安装或迁移前，请停止旧服务并备份配置、完整数据目录（含 `secrets.key`）和插件。在 root 的私有目录中解压安装包，例如 /root/checkin-release，新安装先编辑解压目录中的 `config.example.toml`，再以 root 在解压目录执行：
