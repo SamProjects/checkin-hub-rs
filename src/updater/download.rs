@@ -16,8 +16,6 @@ use std::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-const TAGS: &str = "https://api.github.com/repos/SamProjects/checkin-hub-rs/releases/tags";
-const DOWNLOADS: &str = "https://github.com/SamProjects/checkin-hub-rs/releases/download";
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 const MAX_EXPANDED: u64 = 128 * 1024 * 1024;
 const MAX_VERSION: usize = 3 * 20 + 2;
@@ -64,6 +62,7 @@ fn verify_manifest(public: &str, signature: &str, manifest: &[u8]) -> Result<()>
 
 #[derive(Deserialize)]
 struct Release {
+    html_url: String,
     tag_name: String,
     draft: bool,
     prerelease: bool,
@@ -378,7 +377,7 @@ pub async fn stream(current: &str, approved: &str) -> Result<()> {
         newer_patch(current, approved)?,
         "Approved release is not a newer patch"
     );
-    let url = format!("{TAGS}/v{approved}");
+    let url = format!("{}/tags/v{approved}", crate::release_source::RELEASES);
     let client = client()?;
     let release: Release = serde_json::from_slice(
         &limited_bytes(response(&client, &url, 20).await?, 1024 * 1024).await?,
@@ -413,7 +412,9 @@ pub async fn stream(current: &str, approved: &str) -> Result<()> {
     );
     let signature_name = format!("{name}.sig");
     release.asset(&signature_name)?;
-    let base = format!("{DOWNLOADS}/{}", release.tag_name);
+    let repository = crate::release_source::repository(&release.html_url, &release.tag_name)
+        .context("Unexpected release repository")?;
+    let base = format!("https://github.com/{repository}/releases/download/{}", release.tag_name);
     let signature = limited_bytes(
         response(&client, &format!("{base}/{signature_name}"), 30).await?,
         MAX_SIGNATURE,

@@ -2,6 +2,7 @@ mod backup;
 mod cloud_backup;
 mod config;
 mod update_policy;
+mod release_source;
 mod db;
 mod domains;
 mod notify;

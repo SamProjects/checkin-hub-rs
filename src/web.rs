@@ -2732,7 +2732,7 @@ async fn latest_release() -> anyhow::Result<ReleaseCheck> {
         .timeout(std::time::Duration::from_secs(20))
         .build()?;
 
-    let url = "https://api.github.com/repos/SamProjects/checkin-hub-rs/releases/latest";
+    let url = format!("{}/latest", crate::release_source::RELEASES);
     let mut response = client.get(url).send().await?.error_for_status()?;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -2748,6 +2748,10 @@ async fn latest_release() -> anyhow::Result<ReleaseCheck> {
     anyhow::ensure!(
         v["draft"].as_bool() == Some(false) && v["prerelease"].as_bool() == Some(false),
         "发布版本不稳定"
+    );
+    anyhow::ensure!(
+        crate::release_source::repository(v["html_url"].as_str().unwrap_or(""), latest).is_some(),
+        "发布仓库与预期不符"
     );
     let has_update = release_is_newer(current, latest);
     let online_eligible = installed_update_status().enabled()
