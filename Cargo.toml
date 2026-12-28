@@ -1,6 +1,6 @@
 [package]
 name = "checkin-hub-rs"
-version = "0.3.14"
+version = "0.3.15"
 edition = "2021"
 default-run = "checkin-hub-rs"
 description = "SiChen Panel (司辰面板) — Lightweight Rust task automation with QuickJS, exec plugins, SQLite, and modern Web UI"
