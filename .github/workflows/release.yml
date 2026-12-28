@@ -89,6 +89,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp target/${{ matrix.target }}/release/checkin-hub-rs dist/
+          ln -s checkin-hub-rs dist/sichen
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             key_line="$(printf '%s\n' "$CHECKIN_RELEASE_PUBLIC_KEY" | sed -n '2{s/\r$//;p;}')"
             if [[ ! "$key_line" =~ ^[A-Za-z0-9+/]{56}$ ]] ||

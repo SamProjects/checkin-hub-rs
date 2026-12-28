@@ -477,12 +477,12 @@ export default function App() {
     return (
       <div className="auth-shell">
         <div className="auth-card">
-          <div className="auth-logo"><Zap size={22} /></div>
+          <div className="auth-logo"><Clock size={22} /></div>
           <a className="project-link auth-project-link" href={projectUrl}>
             <Github size={15} aria-hidden="true" /> GitHub 项目源码
           </a>
-          <h1>{auth.initialized ? "管理员登录" : "初始化管理员账号"}</h1>
-          <p>{auth.initialized ? "登录 checkin-hub-rs 管理签到任务与环境变量" : "首次启动请设置管理员密码（至少 6 位）以保护 Cookie 与配置安全"}</p>
+          <h1>司辰面板 · {auth.initialized ? "管理员登录" : "初始化管理员账号"}</h1>
+          <p>{auth.initialized ? "管理自动化任务与环境变量" : "首次启动请设置管理员密码（至少 6 位）以保护 Cookie 与配置安全"}</p>
           <form onSubmit={handleAuthSubmit}>
             {!auth.initialized && <div className="field">
               <label htmlFor="setup-code">初始化码</label>
@@ -686,10 +686,10 @@ export default function App() {
     <div className="layout">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-mark"><Zap size={18} /></div>
+          <div className="brand-mark"><Clock size={18} /></div>
           <div>
-            <div className="brand-name">checkin-hub-rs</div>
-            <div className="brand-ver">v{auth.version} · Rust</div>
+            <div className="brand-name">司辰面板</div>
+            <div className="brand-ver">SiChen · v{auth.version}</div>
             <a className="project-link" href={projectUrl}>
               <Github size={14} aria-hidden="true" /> GitHub 项目源码
             </a>
@@ -1097,7 +1097,7 @@ export default function App() {
                   <div className="card">
                     <div className="card-header"><h3 className="card-title">Bark / Server酱 / 飞书</h3></div>
                     <NotifyField label="Bark URL" k="bark_url" form={notifyForm} setForm={setNotifyForm} placeholder="https://api.day.app/YOUR_KEY" />
-                    <NotifyField label="Bark 分组" k="bark_group" form={notifyForm} setForm={setNotifyForm} placeholder="checkin-hub-rs" />
+                    <NotifyField label="Bark 分组" k="bark_group" form={notifyForm} setForm={setNotifyForm} placeholder="司辰面板" />
                     <NotifyField label="Server酱 SendKey" k="sc_key" form={notifyForm} setForm={setNotifyForm} />
                     <NotifyField label="飞书机器人 Webhook URL" k="fs_url" form={notifyForm} setForm={setNotifyForm} placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
                   </div>
@@ -1373,11 +1373,11 @@ export default function App() {
             setIsSavingSub(false);
           }
         }}>
-          <div className="field"><label>订阅名称</label><input type="text" value={subForm.name} onChange={e => setSubForm({ ...subForm, name: e.target.value })} required placeholder="checkin-hub-rs-plugins" /></div>
+          <div className="field"><label>订阅名称</label><input type="text" value={subForm.name} onChange={e => setSubForm({ ...subForm, name: e.target.value })} required placeholder="sichen-plugins" /></div>
           <div className="field">
             <label>GitHub 仓库地址 / 清单 .json / 单脚本 .js URL</label>
             <div style={{ display: "flex", gap: 6 }}>
-              <input type="text" value={subForm.url} onChange={e => setSubForm({ ...subForm, url: e.target.value })} required placeholder="https://github.com/SamProjects/checkin-hub-rs-plugins" />
+              <input type="text" value={subForm.url} onChange={e => setSubForm({ ...subForm, url: e.target.value })} required placeholder="https://github.com/SamProjects/sichen-plugins" />
               <button type="button" className="btn sm" style={{ whiteSpace: "nowrap" }} onClick={async () => {
                 if (!subForm.url.trim()) return toast("请先输入仓库 URL");
                 toast("正在扫描仓库插件...");

@@ -36,7 +36,7 @@ use tracing_subscriber::EnvFilter;
     name = "checkin-hub-rs",
     version,
     arg_required_else_help = true,
-    about = "Lightweight unified check-in system in Rust with QuickJS, exec plugins, SQLite, and Web UI"
+    about = "SiChen Panel (司辰面板) — Lightweight Rust task automation with QuickJS, exec plugins, SQLite, and Web UI"
 )]
 struct Cli {
     /// Path to config.toml (optional; defaults are used if missing)

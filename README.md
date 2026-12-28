@@ -1,8 +1,10 @@
-# checkin-hub-rs
+# 司辰面板 · SiChen Panel
 
 [MIT-No-Claude 2.0 草案](LICENSE) · 未经事先书面授权，禁止将本项目用于 Claude。
 
-用 Rust 写的轻量签到调度工具，打算用来替代青龙面板，主要跑在 ARMv7 OpenWrt 软路由和 Linux 服务器上。
+司辰面板是用 Rust 编写的轻量自托管自动化面板，支持定时运行脚本、签到、备份和通知，适用于 OpenWrt 路由器、NAS 和 Linux 服务器。
+
+原项目名为 checkin-hub-rs。已有部署请保留原服务名、安装目录、启动命令和插件订阅地址。Linux 新安装可使用同目录下的 `sichen` 命令，原命令 `checkin-hub-rs` 继续可用。
 
 ## 定时备份
 
