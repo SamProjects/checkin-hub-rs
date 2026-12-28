@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, getAuthToken } from "./api";
 import { Database, Cloud, RefreshCw } from "lucide-react";
 
@@ -242,23 +242,28 @@ export function BackupEditor({
 
 export function BackupSettings() {
   const [s, set] = useState<Status>();
+  const admin = useRef<HTMLInputElement>(null);
+  const addPanel = useRef<HTMLDetailsElement>(null);
+  const [notice, place] = useState<"admin" | "form" | "list">("admin");
   const [msg, show] = useState("");
   const [busy, wait] = useState(false);
   const [key, setKey] = useState("");
   const [password, pass] = useState("");
   const [form, edit] = useState<Record<string, string>>({ kind: "webdav" });
-  const load = () =>
+  const load = (added = false) =>
     api<Status>("/api/backups")
       .then((v) => {
         set(v);
         setKey(v.recipient);
       })
-      .catch((e) => show(e.message));
+      .catch((e) => show(added ? "账户已添加，但列表刷新失败，请刷新页面核对，勿重复添加。" : e.message));
   useEffect(() => {
     void load();
   }, []);
   async function download(id: string) {
+    place("admin");
     if (!password) {
+      admin.current?.focus();
       show("请先在本页上方输入管理员密码");
       return;
     }
@@ -291,8 +296,11 @@ export function BackupSettings() {
     }
   }
   async function send(action: string, extra: object) {
+    const add = action === "add";
+    place(add && password ? "form" : "admin");
     if (!password) {
-      show("请先输入管理员密码");
+      admin.current?.focus();
+      show(add ? "账户尚未添加。请输入司辰面板管理员密码，再点击「添加账户」。" : "请先输入管理员密码");
       return;
     }
     wait(true);
@@ -302,11 +310,16 @@ export function BackupSettings() {
         method: "POST",
         body: JSON.stringify({ action, password, ...extra }),
       });
-      if (action === "add") edit({ kind: form.kind });
-      show(
+      if (add) {
+        place("list");
+        edit({ kind: form.kind });
+        if (addPanel.current) addPanel.current.open = false;
+        show("账户已添加，建议先测试连接。");
+      } else show(
         action === "test" ? "连接成功，写入权限请用备份任务验证" : "操作已完成",
       );
-      await load();
+      await load(add);
+      if (add) addPanel.current?.scrollIntoView({ block: "center" });
     } catch (e: any) {
       show(e.message);
     } finally {
@@ -339,12 +352,13 @@ export function BackupSettings() {
           管理员密码（每次修改或测试后清空）
           <input
             type="password"
+            ref={admin}
             value={password}
             autoComplete="current-password"
             onChange={(e) => pass(e.target.value)}
           />
         </label>
-        <p role="status">{msg}</p>
+        {notice === "admin" && <p role="status">{msg}</p>}
         <b>恢复公钥</b>
         <p>
           在可信设备上运行{" "}
@@ -370,6 +384,8 @@ export function BackupSettings() {
         <h3 className="card-title">
           <Cloud size={17} /> 云端账户
         </h3>
+        {s?.accounts.length === 0 && <p>尚未添加云端账户。本地备份无需添加账户。</p>}
+
         {s?.accounts.map((a) => (
           <div className="backup-line" key={a.id}>
             <b>
@@ -394,7 +410,8 @@ export function BackupSettings() {
             </button>
           </div>
         ))}
-        <details>
+        {notice === "list" && <p role="status">{msg}</p>}
+        <details ref={addPanel}>
           <summary>＋ 添加存储账户</summary>
           <form
             onSubmit={(e) => {
@@ -452,6 +469,8 @@ export function BackupSettings() {
               )
             )}
             {oauth && input("token", "OAuth Refresh Token", true)}
+            <small>添加时需在页面顶部填写司辰面板管理员密码，与存储服务的应用密码不同。</small>
+            {notice === "form" && <strong role="status">{msg}</strong>}
             <button className="btn primary" disabled={busy}>
               添加账户
             </button>
@@ -463,7 +482,7 @@ export function BackupSettings() {
           <b>
             <Database size={16} /> 备份记录
           </b>
-          <button className="btn sm" onClick={() => void load()}>
+          <button className="btn sm" disabled={busy} onClick={() => { place("list"); show(""); void load(); }}>
             <RefreshCw size={13} /> 刷新
           </button>
         </div>
