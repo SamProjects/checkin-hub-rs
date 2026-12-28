@@ -205,10 +205,6 @@ pub fn plan(args: &[String]) -> Result<Plan> {
             "目标重复、保留份数或相对路径无效"
         );
     }
-    ensure!(
-        !p.before_update || p.targets.iter().any(|t| t.id != "local"),
-        "升级附加备份需要至少一个云端目标"
-    );
     Ok(p)
 }
 pub fn validate(db: &Database, args: &[String]) -> Result<()> {

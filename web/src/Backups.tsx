@@ -146,6 +146,7 @@ export function BackupEditor({
         </select>
       </div>
       <b>备份目标 · 可多选</b>
+      {!p.targets.length && <p role="alert">请至少选择一个备份目标。</p>}
       {targets.map((a) => {
         const t = p.targets.find((t) => t.id === a.id);
         return (
@@ -222,12 +223,12 @@ export function BackupEditor({
       </label>
       {p.before_update && (
         <small>
-          任务启用且包含云端目标时生效。附加备份失败将阻止本次升级，系统仍保留完整本地升级备份。
+          任务启用后生效，可仅备份到本地。附加备份失败将阻止本次升级，系统仍保留完整本地升级备份。
         </small>
       )}
       {error && <p role="alert">{error}</p>}
       <small>
-        在「通知与设置 →
+        仅本地备份无需云端账户。云端备份请在「通知与设置 →
         备份存储」添加账户和公钥。云端强制加密。先在网盘创建目标目录。
       </small>
       {status &&

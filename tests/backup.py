@@ -13,6 +13,18 @@ from domains import daemon
 
 
 with tempfile.TemporaryDirectory() as tmp:
+    cfg = Path(tmp, "config.toml")
+    cfg.write_text(f'[global]\ndata_dir="{tmp}"\nplugins_dir="{tmp}/plugins"\n')
+    with daemon(sys.argv[1], cfg, dict(username="owner", password=secrets.token_hex())) as api:
+        plan = dict(modules=["tasks"], level=6, before_update=True, encrypt_local=False,
+                    targets=[dict(id="local", path="daily", keep=1)])
+        tid = api("tasks", dict(name="local", task_type="backup", args=[json.dumps(plan)],
+                                cron="0 0 * * *", enabled=True))["id"]
+        assert api(f"tasks/{tid}/run", {})["ok"]
+        assert any(Path(tmp, "task-backups/daily").iterdir())
+
+
+with tempfile.TemporaryDirectory() as tmp:
     binary = sys.argv[1]
     root = Path(tmp)
     cfg = root / "config.toml"
