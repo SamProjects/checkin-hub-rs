@@ -502,15 +502,36 @@ pub(crate) fn scheduled(
     dir: &Path,
     modules: &[String],
     level: u32,
+    zstd: bool,
 ) -> Result<()> {
     let _guard = BACKUP_LOCK
         .lock()
         .map_err(|_| anyhow::anyhow!("备份锁异常"))?;
+    let file = File::create(dir.join("snapshot"))?;
+    if zstd {
+        let mut encoder = zstd::Encoder::new(file, level as i32)?;
+        encoder.window_log(20)?;
+        encoder.include_checksum(true)?;
+        scheduled_tar(config, data, plugins, dir, modules, &mut encoder)?;
+        encoder.finish()?.sync_all()?;
+    } else {
+        let mut encoder = GzEncoder::new(file, Compression::new(level));
+        scheduled_tar(config, data, plugins, dir, modules, &mut encoder)?;
+        encoder.finish()?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn scheduled_tar(
+    config: &Path,
+    data: &Path,
+    plugins: &Path,
+    dir: &Path,
+    modules: &[String],
+    writer: &mut dyn io::Write,
+) -> Result<()> {
     let has = |k: &str| modules.iter().any(|s| s == k);
-    let mut archive = Builder::new(GzEncoder::new(
-        File::create(dir.join("snapshot.tar.gz"))?,
-        Compression::new(level),
-    ));
+    let mut archive = Builder::new(writer);
     let manifest = serde_json::to_vec(
         &serde_json::json!({"version":env!("CARGO_PKG_VERSION"),"modules":modules,"created":chrono::Utc::now().to_rfc3339()}),
     )?;
@@ -593,6 +614,6 @@ pub(crate) fn scheduled(
             &data.join(BACKUPS),
         )?;
     }
-    archive.into_inner()?.finish()?.sync_all()?;
+    archive.finish()?;
     Ok(())
 }

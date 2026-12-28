@@ -92,17 +92,25 @@ with tempfile.TemporaryDirectory() as tmp:
         api("backups", dict(action="passphrase", password=user["password"], passphrase=phrase))
         status = api("backups")
         assert status["password_set"] and phrase not in str(status)
-        plan = dict(modules=["tasks"], level=6, targets=[local], encrypt_local=True)
+        plan = dict(modules=["tasks","plugins"], zstd=True, level=1, targets=[local], encrypt_local=True)
+        plugin = root / "plugins/sample.js"
+        plugin.parent.mkdir(exist_ok=True)
+        plugin.write_bytes(secrets.token_bytes(180000))
         tid = api("tasks", dict(name="password", task_type="backup", args=[json.dumps(plan)],
                                 cron="0 0 * * *", enabled=False))["id"]
         assert api(f"tasks/{tid}/run", {})["ok"]
-        archive, = (root / "task-backups/daily").glob("*.age")
+        archive, = (root / "task-backups/daily").glob("*.tar.zst.enc")
         api("backups", dict(action="passphrase", password=user["password"], passphrase=secrets.token_hex()))
     assert phrase.encode() not in (root / "checkin.db").read_bytes()
     out = root / "restored"
     cmd = [binary, "backup-restore", archive, out]
     assert subprocess.run(cmd, input=b"wrong password\n", capture_output=True).returncode
     assert not out.exists()
+    damaged = root / "damaged"
+    damaged.write_bytes(archive.read_bytes()[:-1])
+    assert subprocess.run([binary, "backup-restore", damaged, out], input=(phrase+"\n").encode(), capture_output=True).returncode
+    assert not out.exists()
     subprocess.run(cmd, input=(phrase+"\n").encode(), check=True)
     assert (out / "data/checkin.db").is_file()
+    assert (out / "plugins/sample.js").read_bytes() == plugin.read_bytes()
     print("PASS: password backup, rotation and offline recovery")

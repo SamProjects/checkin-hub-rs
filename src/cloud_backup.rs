@@ -12,6 +12,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
+mod password;
 mod remote;
 
 pub static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -46,12 +47,13 @@ pub fn keygen(path: &Path) -> Result<String> {
     Ok(id.to_public().to_string())
 }
 fn encrypt(recipient: &str, password: &str, input: &Path, output: &Path) -> Result<()> {
-    let enc = if !password.is_empty() {
-        // Bound scrypt workspace on routers to ~64 MiB, independent of CPU speed.
-        let mut key = age::scrypt::Recipient::new(password.to_owned().into());
-        key.set_work_factor(16);
-        age::Encryptor::with_recipients(std::iter::once(&key as &dyn age::Recipient))?
-    } else {
+    if !password.is_empty() {
+        let mut dest = new_file(output)?;
+        password::seal(File::open(input)?, &mut dest, password)?;
+        dest.sync_all()?;
+        return Ok(());
+    }
+    let enc = {
         let key = recipient
             .parse::<x25519::Recipient>()
             .map_err(|_| anyhow::anyhow!("恢复公钥无效"))?;
@@ -180,6 +182,8 @@ pub struct Plan {
     pub before_update: bool,
     modules: Vec<String>,
     targets: Vec<Destination>,
+    #[serde(default)]
+    zstd: bool,
     level: u32,
     encrypt_local: bool,
 }
@@ -294,12 +298,12 @@ fn prepared(
         data,
         &format!(".tmp-{:032x}", rand::random::<u128>()),
     )?);
-    backup::scheduled(config, data, plugins, &dir.0, &p.modules, p.level)?;
-    let src = dir.0.join("snapshot.tar.gz");
+    backup::scheduled(config, data, plugins, &dir.0, &p.modules, p.level, p.zstd)?;
+    let src = dir.0.join("snapshot");
     let hash = digest(&src)?;
     let mut encrypted = None;
     if p.encrypt_local || p.targets.iter().any(|t| t.id != "local") {
-        let out = src.with_extension("gz.age");
+        let out = src.with_extension("enc");
         encrypt(key, password, &src, &out)?;
         encrypted = Some(digest(&out)?);
     }
@@ -350,7 +354,16 @@ pub async fn run(
     let cached = backup::private_path(&data, "")?.join(format!(".retry-{}.age", task.id));
     let cache_key = format!("backup_retry_{}", task.id);
     let old = db.get_setting(&cache_key)?.unwrap_or_default();
-    let cache_tag = format!("{cycle}:{}:{}:", stores.recipient, stores.revision);
+    let cache_tag = format!(
+        "v2:{cycle}:{}:{}:{}:{}:",
+        stores.recipient, stores.revision, p.zstd, p.level
+    );
+    let archive_ext = if p.zstd { "tar.zst" } else { "tar.gz" };
+    let encrypted_ext = if stores.passphrase.is_empty() {
+        "age"
+    } else {
+        "enc"
+    };
     let reuse = attempt.is_some_and(|n| n > 0)
         && pending.iter().all(|t| t.id != "local" || encrypt_local)
         && old.starts_with(&cache_tag);
@@ -369,7 +382,7 @@ pub async fn run(
                 &root,
                 &format!(".tmp-{:032x}", rand::random::<u128>()),
             )?);
-            let out = dir.0.join("snapshot.tar.gz.age");
+            let out = dir.0.join("snapshot.enc");
             let mut src = backup::secure_open(&copy)?;
             io::copy(&mut src, &mut new_file(&out)?)?;
             let sha = digest(&out)?;
@@ -397,8 +410,16 @@ pub async fn run(
                 }
             });
         let encrypted = !local || encrypt_local;
-        let ext = if encrypted { "tar.gz.age" } else { "tar.gz" };
-        let src = dir.0.join(format!("snapshot.{ext}"));
+        let ext = if encrypted {
+            format!("{archive_ext}.{encrypted_ext}")
+        } else {
+            archive_ext.to_owned()
+        };
+        let src = dir.0.join(if encrypted {
+            "snapshot.enc"
+        } else {
+            "snapshot"
+        });
         let name = format!("{prefix}{:016x}.{ext}", rand::random::<u64>());
         let mut r = Record {
             name: name.clone(),
@@ -494,7 +515,7 @@ pub async fn run(
     }
     if let Some(n) = attempt {
         if failed && n < task.max_retries && cipher.is_some() && !reuse {
-            let encrypted = dir.0.join("snapshot.tar.gz.age");
+            let encrypted = dir.0.join("snapshot.enc");
             if cached.try_exists()? {
                 fs::remove_file(&cached)?;
             }
@@ -616,22 +637,29 @@ pub fn restore(
     let mut file = io::BufReader::new(File::open(input)?);
     use std::io::BufRead;
     let encrypted = file.fill_buf()?.starts_with(b"age-encryption.org/");
-    let reader: Box<dyn Read> = if encrypted {
+    let read_password = || -> Result<String> {
+        use std::io::IsTerminal;
+        let password = if io::stdin().is_terminal() {
+            rpassword::prompt_password("请输入创建此备份时的备份密码：")?
+        } else {
+            let mut line = String::new();
+            io::stdin().lock().take(515).read_line(&mut line)?;
+            line.trim_end_matches(['\r', '\n']).to_owned()
+        };
+        ensure!(
+            !password.is_empty() && password.len() <= 512,
+            "请提供备份密码"
+        );
+        Ok(password)
+    };
+    let reader: Box<dyn Read> = if file.fill_buf()?.starts_with(password::MAGIC) {
+        ensure!(key.is_none(), "密码备份无需 --key");
+        Box::new(password::Reader::open(file, &read_password()?)?)
+    } else if encrypted {
         let dec = age::Decryptor::new_buffered(file)?;
         if dec.is_scrypt() {
             ensure!(key.is_none(), "密码备份无需 --key，请直接运行恢复命令");
-            use std::io::IsTerminal;
-            let password = if io::stdin().is_terminal() {
-                rpassword::prompt_password("请输入创建此备份时的备份密码：")?
-            } else {
-                let mut line = String::new();
-                io::stdin().lock().take(515).read_line(&mut line)?;
-                line.trim_end_matches(['\r', '\n']).to_owned()
-            };
-            ensure!(
-                !password.is_empty() && password.len() <= 512,
-                "请提供备份密码"
-            );
+            let password = read_password()?;
             let mut id = age::scrypt::Identity::new(password.into());
             id.set_max_work_factor(16);
             Box::new(
@@ -658,7 +686,15 @@ pub fn restore(
     }
     dir.create(output).context("恢复目录必须不存在")?;
     let result = (|| -> Result<()> {
-        let mut archive = tar::Archive::new(flate2::read::MultiGzDecoder::new(reader));
+        let mut reader = io::BufReader::new(reader);
+        let decoded: Box<dyn Read> = if reader.fill_buf()?.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+            let mut decoder = zstd::Decoder::with_buffer(reader)?;
+            decoder.window_log_max(20)?;
+            Box::new(decoder)
+        } else {
+            Box::new(flate2::read::MultiGzDecoder::new(reader))
+        };
+        let mut archive = tar::Archive::new(decoded);
         let mut total = 0u64;
         for item in archive.entries()? {
             let mut entry = item?;

@@ -28,6 +28,7 @@ type Plan = {
   before_update?: boolean;
   modules: string[];
   targets: Target[];
+  zstd?: boolean;
   level: number;
   encrypt_local: boolean;
 };
@@ -62,7 +63,8 @@ export function initialPlan(task: any): Plan {
   return {
     modules: recommended,
     targets: [{ id: "local", path: "daily", keep: 7 }],
-    level: 6,
+    level: 1,
+    zstd: true,
     encrypt_local: false,
   };
 }
@@ -136,6 +138,12 @@ export function BackupEditor({
         配置文件按原文保存，可能包含账号与凭证。单独恢复任务时还需对应插件和环境变量。
       </small>
       <div className="field">
+        <label>压缩格式</label>
+        <select value={p.zstd ? "zstd" : "gzip"}
+          onChange={e => change({ ...p, zstd: e.target.value === "zstd" })}>
+          <option value="zstd">Zstandard（.tar.zst）</option>
+          <option value="gzip">Gzip（.tar.gz）</option>
+        </select>
         <label>压缩等级</label>
         <select
           value={p.level}
@@ -366,7 +374,7 @@ export function BackupSettings() {
         </label>
         {notice === "admin" && <p role="status">{msg}</p>}
         <b>备份密码 · {s?.password_set ? "已设置" : s?.recipient ? "沿用旧公钥" : "未设置"}</b>
-        <p>云端和勾选加密的本地备份共用此密码。请使用独立的长密码并另行保管，忘记后无法用管理员密码重置旧文件。每次加密临时需要约 64 MiB 额外内存。</p>
+        <p>云端和勾选加密的本地备份共用此密码。请使用独立的长密码并另行保管，忘记后无法用管理员密码重置旧文件。密码加密文件以 .enc 结尾，恢复时使用新版司辰面板程序。</p>
         {s?.recipient && <p className="security-alert">设置密码前继续使用旧公钥。旧备份仍需原私钥，请勿删除。</p>}
         <label>新备份密码（至少 12 个字符）
           <input type="password" autoComplete="new-password" value={phrase}
@@ -386,7 +394,7 @@ export function BackupSettings() {
           }}>
           {s?.password_set ? "更换备份密码" : "保存备份密码"}
         </button>
-        <p>恢复密码备份时运行 <code>./checkin-hub-rs backup-restore backup.tar.gz.age restored</code>，按提示输入备份时使用的密码。</p>
+        <p>恢复密码备份时运行 <code>./checkin-hub-rs backup-restore backup.tar.zst.enc restored</code>，按提示输入备份时使用的密码。</p>
       </section>
       <section className="card">
         <h3 className="card-title">
