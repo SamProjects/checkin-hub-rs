@@ -45,11 +45,18 @@ pub fn keygen(path: &Path) -> Result<String> {
     f.sync_all()?;
     Ok(id.to_public().to_string())
 }
-fn encrypt(recipient: &str, input: &Path, output: &Path) -> Result<()> {
-    let key = recipient
-        .parse::<x25519::Recipient>()
-        .map_err(|_| anyhow::anyhow!("恢复公钥无效"))?;
-    let enc = age::Encryptor::with_recipients(std::iter::once(&key as &dyn age::Recipient))?;
+fn encrypt(recipient: &str, password: &str, input: &Path, output: &Path) -> Result<()> {
+    let enc = if !password.is_empty() {
+        // Bound scrypt workspace on routers to ~64 MiB, independent of CPU speed.
+        let mut key = age::scrypt::Recipient::new(password.to_owned().into());
+        key.set_work_factor(16);
+        age::Encryptor::with_recipients(std::iter::once(&key as &dyn age::Recipient))?
+    } else {
+        let key = recipient
+            .parse::<x25519::Recipient>()
+            .map_err(|_| anyhow::anyhow!("恢复公钥无效"))?;
+        age::Encryptor::with_recipients(std::iter::once(&key as &dyn age::Recipient))?
+    };
     let mut stream = enc.wrap_output(new_file(output)?)?;
     io::copy(&mut File::open(input)?, &mut stream)?;
     stream.finish()?.sync_all()?;
@@ -86,6 +93,10 @@ pub struct Store {
 #[derive(Default, Serialize, Deserialize)]
 pub struct Stores {
     pub recipient: String,
+    #[serde(default)]
+    passphrase: String,
+    #[serde(default)]
+    revision: String,
     pub accounts: Vec<Store>,
 }
 impl Stores {
@@ -224,8 +235,9 @@ pub fn validate(db: &Database, args: &[String]) -> Result<()> {
         }
         if t.id != "local" || p.encrypt_local {
             ensure!(
-                stores.recipient.parse::<x25519::Recipient>().is_ok(),
-                "请先在备份存储中设置恢复公钥"
+                !stores.passphrase.is_empty()
+                    || stores.recipient.parse::<x25519::Recipient>().is_ok(),
+                "请先在备份存储中设置备份密码"
             );
         }
     }
@@ -276,6 +288,7 @@ fn prepared(
     config: &Path,
     p: &Plan,
     key: &str,
+    password: &str,
 ) -> Result<(Stage, String, Option<String>)> {
     let dir = Stage(backup::private_path(
         data,
@@ -287,7 +300,7 @@ fn prepared(
     let mut encrypted = None;
     if p.encrypt_local || p.targets.iter().any(|t| t.id != "local") {
         let out = src.with_extension("gz.age");
-        encrypt(key, &src, &out)?;
+        encrypt(key, password, &src, &out)?;
         encrypted = Some(digest(&out)?);
     }
     Ok((dir, hash, encrypted))
@@ -337,7 +350,7 @@ pub async fn run(
     let cached = backup::private_path(&data, "")?.join(format!(".retry-{}.age", task.id));
     let cache_key = format!("backup_retry_{}", task.id);
     let old = db.get_setting(&cache_key)?.unwrap_or_default();
-    let cache_tag = format!("{cycle}:{}:", stores.recipient);
+    let cache_tag = format!("{cycle}:{}:{}:", stores.recipient, stores.revision);
     let reuse = attempt.is_some_and(|n| n > 0)
         && pending.iter().all(|t| t.id != "local" || encrypt_local)
         && old.starts_with(&cache_tag);
@@ -348,6 +361,7 @@ pub async fn run(
     let plugins = cfg.global.plugins_dir.clone();
     let root = data.clone();
     let key = stores.recipient.clone();
+    let password = stores.passphrase.clone();
     let copy = cached.clone();
     let (dir, plain, cipher) = tokio::task::spawn_blocking(move || {
         if reuse && copy.is_file() {
@@ -362,10 +376,10 @@ pub async fn run(
             ensure!(old.ends_with(&sha), "重试缓存校验失败");
             return Ok((dir, String::new(), Some(sha)));
         }
-        prepared(&root, &plugins, &config, &p, &key)
+        prepared(&root, &plugins, &config, &p, &key, &password)
     })
     .await?
-    .context("创建备份失败，请检查公钥、目录权限和磁盘空间")?;
+    .context("创建备份失败，请检查备份加密设置、目录权限和磁盘空间")?;
     let mut messages = vec![];
     let mut failed = false;
     for t in pending {
@@ -522,7 +536,7 @@ pub fn overview(db: &Database) -> Result<serde_json::Value> {
     rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     rows.truncate(100);
     Ok(
-        serde_json::json!({"accounts":accounts,"recipient":stores.recipient,"history":rows.into_iter().map(|e|e.1).collect::<Vec<_>>() }),
+        serde_json::json!({"accounts":accounts,"recipient":stores.recipient,"password_set":!stores.passphrase.is_empty(),"history":rows.into_iter().map(|e|e.1).collect::<Vec<_>>() }),
     )
 }
 pub async fn change(
@@ -531,10 +545,23 @@ pub async fn change(
     id: &str,
     account: Store,
     recipient: String,
+    passphrase: String,
 ) -> Result<()> {
     let mut stores = Stores::load(db).context("无法读取存储")?;
     match action {
+        "passphrase" => {
+            ensure!(
+                passphrase.trim().chars().count() >= 12
+                    && passphrase.len() <= 512
+                    && !passphrase.chars().any(char::is_control),
+                "备份密码至少 12 个字符，最多 512 字节，不可包含控制字符"
+            );
+            stores.passphrase = passphrase;
+            stores.recipient.clear();
+            stores.revision = format!("{:032x}", rand::random::<u128>());
+        }
         "key" => {
+            ensure!(stores.passphrase.is_empty(), "已切换到密码加密，请刷新面板");
             ensure!(
                 recipient.parse::<x25519::Recipient>().is_ok(),
                 "请输入 age1 开头的公钥"
@@ -586,17 +613,42 @@ pub fn restore(
     if let Some(hash) = expected {
         ensure!(digest(input)?.eq_ignore_ascii_case(hash), "归档摘要不匹配")
     }
-    let reader: Box<dyn Read> = if let Some(k) = key {
-        let id = fs::read_to_string(k)?
-            .trim()
-            .parse::<x25519::Identity>()
-            .map_err(|_| anyhow::anyhow!("私钥无效"))?;
-        Box::new(
-            age::Decryptor::new(File::open(input)?)?
-                .decrypt(std::iter::once(&id as &dyn age::Identity))?,
-        )
+    let mut file = io::BufReader::new(File::open(input)?);
+    use std::io::BufRead;
+    let encrypted = file.fill_buf()?.starts_with(b"age-encryption.org/");
+    let reader: Box<dyn Read> = if encrypted {
+        let dec = age::Decryptor::new_buffered(file)?;
+        if dec.is_scrypt() {
+            ensure!(key.is_none(), "密码备份无需 --key，请直接运行恢复命令");
+            use std::io::IsTerminal;
+            let password = if io::stdin().is_terminal() {
+                rpassword::prompt_password("请输入创建此备份时的备份密码：")?
+            } else {
+                let mut line = String::new();
+                io::stdin().lock().take(515).read_line(&mut line)?;
+                line.trim_end_matches(['\r', '\n']).to_owned()
+            };
+            ensure!(
+                !password.is_empty() && password.len() <= 512,
+                "请提供备份密码"
+            );
+            let mut id = age::scrypt::Identity::new(password.into());
+            id.set_max_work_factor(16);
+            Box::new(
+                dec.decrypt(std::iter::once(&id as &dyn age::Identity))
+                    .context("备份密码错误或文件损坏")?,
+            )
+        } else {
+            let k = key.context("旧版加密备份需要 --key recovery.key")?;
+            let id = fs::read_to_string(k)?
+                .trim()
+                .parse::<x25519::Identity>()
+                .map_err(|_| anyhow::anyhow!("私钥无效"))?;
+            Box::new(dec.decrypt(std::iter::once(&id as &dyn age::Identity))?)
+        }
     } else {
-        Box::new(File::open(input)?)
+        ensure!(key.is_none(), "此文件不是 age 加密备份");
+        Box::new(file)
     };
     let mut dir = fs::DirBuilder::new();
     #[cfg(unix)]
@@ -760,7 +812,7 @@ mod tests {
         let encrypted = dir.0.join("out");
         let restored = dir.0.join("restore");
         fs::write(&input, b"fixture")?;
-        encrypt(&recipient, &input, &encrypted)?;
+        encrypt(&recipient, "", &input, &encrypted)?;
         assert!(decrypt(&other, &encrypted, &restored).is_err());
         assert!(!restored.exists());
         let len = fs::metadata(&encrypted)?.len();

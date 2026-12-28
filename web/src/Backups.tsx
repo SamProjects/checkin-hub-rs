@@ -33,6 +33,7 @@ type Plan = {
 };
 type Status = {
   recipient: string;
+  password_set: boolean;
   accounts: Account[];
   history: {
     task: string;
@@ -229,12 +230,12 @@ export function BackupEditor({
       {error && <p role="alert">{error}</p>}
       <small>
         仅本地备份无需云端账户。云端备份请在「通知与设置 →
-        备份存储」添加账户和公钥。云端强制加密。先在网盘创建目标目录。
+        备份存储」添加账户并设置备份密码。云端强制加密。先在网盘创建目标目录。
       </small>
       {status &&
-        !status.recipient &&
+        !status.password_set && !status.recipient &&
         p.targets.some((t) => t.id !== "local" || p.encrypt_local) && (
-          <p className="security-alert">尚未设置恢复公钥，无法加密。</p>
+          <p className="security-alert">尚未设置备份密码，无法加密。</p>
         )}
     </div>
   );
@@ -247,14 +248,15 @@ export function BackupSettings() {
   const [notice, place] = useState<"admin" | "form" | "list">("admin");
   const [msg, show] = useState("");
   const [busy, wait] = useState(false);
-  const [key, setKey] = useState("");
+  const [phrase, setPhrase] = useState("");
+  const [repeat, setRepeat] = useState("");
   const [password, pass] = useState("");
   const [form, edit] = useState<Record<string, string>>({ kind: "webdav" });
   const load = (added = false) =>
     api<Status>("/api/backups")
       .then((v) => {
         set(v);
-        setKey(v.recipient);
+
       })
       .catch((e) => show(added ? "账户已添加，但列表刷新失败，请刷新页面核对，勿重复添加。" : e.message));
   useEffect(() => {
@@ -310,7 +312,11 @@ export function BackupSettings() {
         method: "POST",
         body: JSON.stringify({ action, password, ...extra }),
       });
-      if (add) {
+      if (action === "passphrase") {
+        setPhrase("");
+        setRepeat("");
+        show("备份密码已保存，将用于此后创建的加密备份。");
+      } else if (add) {
         place("list");
         edit({ kind: form.kind });
         if (addPanel.current) addPanel.current.open = false;
@@ -359,26 +365,28 @@ export function BackupSettings() {
           />
         </label>
         {notice === "admin" && <p role="status">{msg}</p>}
-        <b>恢复公钥</b>
-        <p>
-          在可信设备上运行{" "}
-          <code>checkin-hub-rs backup-keygen recovery.key</code>
-          。离线保存私钥，只粘贴输出的公钥。更换公钥后仍需旧私钥恢复旧备份。
-        </p>
-        <input
-          aria-label="恢复公钥"
-          type="text"
-          placeholder="age1…"
-          value={key}
-          onChange={(e) => setKey(e.target.value)}
-        />
-        <button
-          className="btn"
-          disabled={busy || !key || s?.recipient === key}
-          onClick={() => send("key", { recipient: key.trim() })}
-        >
-          保存公钥
+        <b>备份密码 · {s?.password_set ? "已设置" : s?.recipient ? "沿用旧公钥" : "未设置"}</b>
+        <p>云端和勾选加密的本地备份共用此密码。请使用独立的长密码并另行保管，忘记后无法用管理员密码重置旧文件。每次加密临时需要约 64 MiB 额外内存。</p>
+        {s?.recipient && <p className="security-alert">设置密码前继续使用旧公钥。旧备份仍需原私钥，请勿删除。</p>}
+        <label>新备份密码（至少 12 个字符）
+          <input type="password" autoComplete="new-password" value={phrase}
+            onChange={e => setPhrase(e.target.value)} />
+        </label>
+        <label>确认备份密码
+          <input type="password" autoComplete="new-password" value={repeat}
+            onChange={e => setRepeat(e.target.value)} />
+        </label>
+        {phrase && Array.from(phrase.trim()).length < 12 && <small>密码至少需要 12 个字符。</small>}
+        {repeat && repeat !== phrase && <p role="alert">两次输入的备份密码不一致。</p>}
+        <button className="btn primary"
+          disabled={busy || !s || Array.from(phrase.trim()).length < 12 || phrase !== repeat}
+          onClick={() => {
+            if (!s?.password_set || confirm("仅新备份使用新密码。恢复旧文件仍需原密码，确认更换？"))
+              void send("passphrase", { passphrase: phrase });
+          }}>
+          {s?.password_set ? "更换备份密码" : "保存备份密码"}
         </button>
+        <p>恢复密码备份时运行 <code>./checkin-hub-rs backup-restore backup.tar.gz.age restored</code>，按提示输入备份时使用的密码。</p>
       </section>
       <section className="card">
         <h3 className="card-title">

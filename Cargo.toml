@@ -9,6 +9,7 @@ repository = "https://github.com/SamProjects/sichen"
 
 [dependencies]
 age = "0.11"
+rpassword = "7"
 reqsign = { version = "0.16.5", default-features = false, features = ["reqwest_request", "services-aws", "services-aliyun", "services-tencent"] }
 anyhow = "1.0"
 axum = "0.8"

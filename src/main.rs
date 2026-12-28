@@ -91,7 +91,7 @@ enum Commands {
     BackupKeygen { key: PathBuf },
     /// Decrypt an encrypted backup into a tar.gz archive
     BackupDecrypt { key: PathBuf, input: PathBuf, output: PathBuf },
-    /// Verify and recover a scheduled backup into a new private directory
+    /// Restore into a new private directory. Password backups prompt on the terminal or read one line from stdin. Use --key only for legacy backups.
     BackupRestore {
         input: PathBuf,
         output: PathBuf,

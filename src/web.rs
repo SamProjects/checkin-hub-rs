@@ -3531,6 +3531,8 @@ struct BackupChange {
     #[serde(default)]
     recipient: String,
     #[serde(default)]
+    passphrase: String,
+    #[serde(default)]
     account: crate::cloud_backup::Store,
 }
 async fn change_backup_store(
@@ -3559,6 +3561,7 @@ async fn change_backup_store(
         .ok()
         .flatten()
         .unwrap_or_default();
+    let reused = change.action == "passphrase" && change.passphrase == change.password;
     let valid = match hash.split(':').collect::<Vec<_>>().as_slice() {
         ["pbkdf2", salt, _] => derive_password(change.password, salt.to_string())
             .await
@@ -3575,6 +3578,9 @@ async fn change_backup_store(
     };
     if let Err(err) = verify_auth(&st.db, &headers) {
         return err.into_response();
+    }
+    if reused {
+        return update_error(StatusCode::BAD_REQUEST, "备份密码不能与管理员密码相同");
     }
     if change.action == "download" {
         return match crate::cloud_backup::download(&st.db, &st.config.global.data_dir, &change.id)
@@ -3602,6 +3608,7 @@ async fn change_backup_store(
         &change.id,
         change.account,
         change.recipient,
+        change.passphrase,
     )
     .await;
     match result {
