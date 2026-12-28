@@ -27,7 +27,7 @@ import {
   api, applyTheme, clearAuthToken, fmtJitter, fmtMs, getAuthToken, hasRememberedLogin,
   REMEMBERED_TOKEN_KEY, SESSION_EXPIRED_EVENT, storeAuthToken,
 } from "./api";
-import { Modal } from "./Modal";
+import { Modal, Toast } from "./Modal";
 
 type TabKey = "dashboard" | "tasks" | "subs" | "envs" | "scripts" | "logs" | "settings";
 type SettingTab = "backup" | "notify" | "system" | "security" | "loginlogs" | "appearance";
@@ -512,7 +512,7 @@ export default function App() {
           </form>
         </div>
         <ProjectFooter />
-        {toastMsg && <div className="toast">{toastMsg}</div>}
+        {toastMsg && <Toast message={toastMsg} />}
       </div>
     );
   }
@@ -1499,7 +1499,7 @@ export default function App() {
         </div>
       </Modal>
 
-      {toastMsg && <div className="toast">{toastMsg}</div>}
+      {toastMsg && <Toast message={toastMsg} />}
     </div>
   );
 }

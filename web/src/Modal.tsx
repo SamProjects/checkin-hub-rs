@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import React, { useEffect, useRef } from "react";
 import { X } from "lucide-react";
 
@@ -58,4 +59,22 @@ export function Modal({ open, title, onClose, children }: ModalProps) {
       {children}
     </dialog>
   );
+}
+
+// showModal() creates a browser top layer above every page z-index.
+export function Toast({ message }: { message: string }) {
+  const [host, setHost] = React.useState<Element>(document.body);
+  React.useLayoutEffect(() => {
+    const sync = () => {
+      const dialogs = document.querySelectorAll("dialog.modal[open]");
+      setHost(dialogs[dialogs.length - 1] ?? document.body);
+    };
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(document.body, {
+      subtree: true, childList: true, attributeFilter: ["open"],
+    });
+    return () => observer.disconnect();
+  }, []);
+  return createPortal(<div className="toast" role="status">{message}</div>, host);
 }
