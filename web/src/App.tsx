@@ -96,7 +96,7 @@ const updateStatusText: Record<OnlineUpdateStatus["status"], string> = {
   rollback: "升级失败，已回滚，请查看系统日志",
 };
 
-const projectUrl = "https://github.com/SamProjects/checkin-hub-rs";
+const projectUrl = "https://github.com/SamProjects/sichen";
 
 const updateTargetKey = "checkin_hub_update_target";
 
@@ -1050,7 +1050,7 @@ export default function App() {
                           }
                         }}>在线升级</button>
                     )}
-                    <a className="btn" href="https://github.com/SamProjects/checkin-hub-rs/releases/latest"
+                    <a className="btn" href="https://github.com/SamProjects/sichen/releases/latest"
                        target="_blank" rel="noopener noreferrer">官方发布页（手动升级）</a>
                   </div>
                   {onlineUpdate && (

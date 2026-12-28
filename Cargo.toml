@@ -5,7 +5,7 @@ edition = "2021"
 default-run = "checkin-hub-rs"
 description = "SiChen Panel (司辰面板) — Lightweight Rust task automation with QuickJS, exec plugins, SQLite, and modern Web UI"
 license-file = "LICENSE"
-repository = "https://github.com/SamProjects/checkin-hub-rs"
+repository = "https://github.com/SamProjects/sichen"
 
 [dependencies]
 age = "0.11"

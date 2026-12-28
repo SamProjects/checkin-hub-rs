@@ -495,7 +495,7 @@ export function BackupSettings() {
         ))}
         <p>
           <a
-            href="https://github.com/SamProjects/checkin-hub-rs/blob/master/docs/cloud-backup.md"
+            href="https://github.com/SamProjects/sichen/blob/master/docs/cloud-backup.md"
             target="_blank"
             rel="noopener noreferrer"
           >

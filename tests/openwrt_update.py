@@ -197,7 +197,7 @@ class OpenWrtUpdateTest(unittest.TestCase):
         source = re.sub(r"(?<![\w/])/(opt|etc|usr)(?=[/\s]|$)", lambda match: f"{self.root}{match[0]}", source)
         self.script = self.prefix / SCRIPT.name
         executable(self.script, source)
-        self.metadata_url = "https://api.github.com/repos/SamProjects/checkin-hub-rs/releases/latest"
+        self.metadata_url = "https://api.github.com/repos/SamProjects/sichen/releases/latest"
 
     def release(self, version="1.0.1", digest_ok=True, signature_ok=True):
         data = version_binary(version)

@@ -18,8 +18,8 @@ public_key=$state/release.pub
 inbox=$state/inbox
 request=$inbox/request
 work=$state/work
-upstream=https://github.com/SamProjects/checkin-hub-rs
-latest=https://api.github.com/repos/SamProjects/checkin-hub-rs/releases/latest
+upstream=https://github.com/SamProjects/sichen
+latest=https://api.github.com/repos/SamProjects/sichen/releases/latest
 
 log() {
     logger -t checkin-hub-rs-upgrade -- "$1"
