@@ -1215,7 +1215,7 @@ async fn discover_sub_plugins(
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .unwrap();
-    let tree_url = format!("https://api.github.com/repos/{owner}/{repo}/git/trees/HEAD?recursive=1");
+    let tree_url = format!("{}/git/trees/HEAD?recursive=1", plugin_api(&owner, &repo));
     let resp = match client.get(&tree_url).send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
@@ -1399,12 +1399,38 @@ fn parse_github_repo(url: &str) -> Option<(String, String)> {
     None
 }
 
+const OFFICIAL_PLUGINS: [&str; 2] = ["checkin-hub-rs-plugins", "sichen-plugins"];
+
+fn official_plugins(owner: &str, repo: &str) -> bool {
+    owner.eq_ignore_ascii_case("SamProjects")
+        && OFFICIAL_PLUGINS.iter().any(|name| name.eq_ignore_ascii_case(repo))
+}
+
+fn plugin_api(owner: &str, repo: &str) -> String {
+    if official_plugins(owner, repo) {
+        "https://api.github.com/repositories/1501486407".into()
+    } else {
+        format!("https://api.github.com/repos/{owner}/{repo}")
+    }
+}
+
+fn plugin_download_repo<'a>(owner: &str, repo: &'a str, url: &str, sha: &str) -> anyhow::Result<&'a str> {
+    if !official_plugins(owner, repo) {
+        return Ok(repo);
+    }
+    OFFICIAL_PLUGINS.into_iter().find(|name| {
+        url.eq_ignore_ascii_case(&format!("https://github.com/SamProjects/{name}/commit/{sha}"))
+    }).ok_or_else(|| anyhow::anyhow!("官方插件仓库的提交地址不匹配"))
+}
+
 const MAX_GITHUB_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_GITHUB_TREE_BYTES: usize = 8 * 1024 * 1024;
 static SUBSCRIPTION_SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Deserialize)]
 struct GitHubCommit {
+    #[serde(default)]
+    html_url: String,
     sha: String,
     commit: GitHubCommitDetails,
 }
@@ -1815,7 +1841,7 @@ async fn sync_subscription(
                 .user_agent("checkin-hub-rs")
                 .timeout(std::time::Duration::from_secs(30))
                 .build()?;
-            let api = format!("https://api.github.com/repos/{owner}/{repo}");
+            let api = plugin_api(&owner, &repo);
             let data = github_response_bytes(
                 client
                     .get(format!("{api}/commits/HEAD"))
@@ -1836,8 +1862,10 @@ async fn sync_subscription(
             .await?;
             let tree: GitHubTree = serde_json::from_slice(&data)?;
             anyhow::ensure!(tree.sha == tree_sha, "GitHub 文件树 SHA 与提交不符");
+            // Only change the download source. Task paths retain the subscribed name.
+            let raw_repo = plugin_download_repo(&owner, &repo, &head.html_url, &head.sha)?;
             let raw_root = reqwest::Url::parse(&format!(
-                "https://raw.githubusercontent.com/{owner}/{repo}/{}",
+                "https://raw.githubusercontent.com/{owner}/{raw_repo}/{}",
                 head.sha
             ))?;
             let scripts = tree.scripts(&sub.selected_plugins)?;
@@ -2956,6 +2984,19 @@ pub async fn check_automatic_updates(st: WebState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_rename_preserves_source_identity() {
+        for repo in OFFICIAL_PLUGINS {
+            assert_eq!(plugin_api("samprojects", repo), "https://api.github.com/repositories/1501486407");
+            for current in OFFICIAL_PLUGINS {
+                let url = format!("https://github.com/SamProjects/{current}/commit/abc");
+                assert_eq!(plugin_download_repo("SamProjects", repo, &url, "abc").unwrap(), current);
+                assert!(plugin_download_repo("SamProjects", repo, &url, "def").is_err());
+            }
+            assert_eq!(plugin_api("other", repo), format!("https://api.github.com/repos/other/{repo}"));
+        }
+    }
 
     #[test]
     fn waits_for_assets_only_on_an_adjacent_patch_without_explicit_risk() {
