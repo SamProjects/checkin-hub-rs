@@ -174,6 +174,17 @@ pub struct Destination {
     pub id: String,
     pub path: String,
     pub keep: usize,
+    #[serde(default)]
+    plain_cloud: bool,
+}
+impl Destination {
+    fn encrypted(&self, encrypt_local: bool) -> bool {
+        if self.id == "local" {
+            encrypt_local
+        } else {
+            !self.plain_cloud
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -237,7 +248,7 @@ pub fn validate(db: &Database, args: &[String]) -> Result<()> {
                 "Google Drive 请填写文件夹 ID"
             );
         }
-        if t.id != "local" || p.encrypt_local {
+        if t.encrypted(p.encrypt_local) {
             ensure!(
                 !stores.passphrase.is_empty()
                     || stores.recipient.parse::<x25519::Recipient>().is_ok(),
@@ -302,7 +313,7 @@ fn prepared(
     let src = dir.0.join("snapshot");
     let hash = digest(&src)?;
     let mut encrypted = None;
-    if p.encrypt_local || p.targets.iter().any(|t| t.id != "local") {
+    if p.targets.iter().any(|t| t.encrypted(p.encrypt_local)) {
         let out = src.with_extension("enc");
         encrypt(key, password, &src, &out)?;
         encrypted = Some(digest(&out)?);
@@ -365,7 +376,7 @@ pub async fn run(
         "enc"
     };
     let reuse = attempt.is_some_and(|n| n > 0)
-        && pending.iter().all(|t| t.id != "local" || encrypt_local)
+        && pending.iter().all(|t| t.encrypted(encrypt_local))
         && old.starts_with(&cache_tag);
     if attempt == Some(0) && cached.try_exists()? {
         fs::remove_file(&cached)?;
@@ -409,7 +420,7 @@ pub async fn run(
                     "已移除的渠道".into()
                 }
             });
-        let encrypted = !local || encrypt_local;
+        let encrypted = t.encrypted(encrypt_local);
         let ext = if encrypted {
             format!("{archive_ext}.{encrypted_ext}")
         } else {
@@ -609,6 +620,7 @@ pub async fn change(
                 id: id.to_owned(),
                 path: String::new(),
                 keep: 1,
+                plain_cloud: false,
             };
             let test = async {
                 remote::Session::open(db, &mut stores, &target)
@@ -794,6 +806,7 @@ pub async fn download(db: &Database, data: &Path, id: &str) -> Result<File> {
                 id: r.target.clone(),
                 path: r.folder.clone(),
                 keep: 1,
+                plain_cloud: false,
             };
             let stage = Stage(backup::private_path(
                 data,
@@ -813,6 +826,19 @@ pub async fn download(db: &Database, data: &Path, id: &str) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloud_backup_defaults_to_encrypted_per_destination() {
+        let mut target: Destination = serde_json::from_str(
+            r#"{"id":"cloud","path":"","keep":7}"#,
+        ).unwrap();
+        assert!(target.encrypted(false));
+        target.plain_cloud = true;
+        assert!(!target.encrypted(true));
+        target.id = "local".into();
+        assert!(target.encrypted(true));
+        assert!(!target.encrypted(false));
+    }
+
     #[test]
     fn rejects_unsafe_paths_and_non_https() {
         for p in [

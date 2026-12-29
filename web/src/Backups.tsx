@@ -23,7 +23,7 @@ const providers: Record<string, string> = {
   cos: "腾讯云 COS",
 };
 type Account = { name: string; id: string; kind: string };
-type Target = { id: string; path: string; keep: number };
+type Target = { id: string; path: string; keep: number; plain_cloud?: boolean };
 type Plan = {
   before_update?: boolean;
   modules: string[];
@@ -249,6 +249,21 @@ export function BackupEditor({
                     />
                   </label>
                 </div>
+                {a.id !== "local" && (
+                  <>
+                    <label>
+                      <input type="checkbox" checked={!t.plain_cloud}
+                        onChange={e => {
+                          const plain = !e.target.checked;
+                          if (plain && !confirm("关闭此目标的备份加密？未加密的归档可能包含 Cookie、Token、管理员信息和数据库密钥。任何能读取文件的人都可能取得这些数据。请确认存储位置安全。")) return;
+                          patch(a.id, { plain_cloud: plain });
+                        }}
+                      />{" "}
+                      加密此云端备份（推荐）
+                    </label>
+                    {t.plain_cloud && <strong role="status">此目标将保存未加密文件，请限制文件访问权限。</strong>}
+                  </>
+                )}
                 {a.id === "local" && (
                   <>
                     <small>
@@ -288,9 +303,9 @@ export function BackupEditor({
       {error && <p role="alert">{error}</p>}
       <small>
         仅本地备份无需云端账户。云端备份请在「通知与设置 →
-        备份存储」添加账户。云端强制加密，请先在网盘创建目标目录。
+        备份存储」添加账户。请先在网盘创建目标目录。
       </small>
-      {status && p.targets.some(t => t.id !== "local" || p.encrypt_local) && (
+      {status && p.targets.some(t => t.id === "local" ? p.encrypt_local : !t.plain_cloud) && (
         status.password_set ? <b role="status">已设置备份密码，可以保存任务。</b>
         : status.recipient ? <small>当前使用旧公钥加密。可在「备份存储」切换为密码。</small>
         : <FirstBackupPassword saved={() => set({ ...status, password_set: true })} />
@@ -410,7 +425,7 @@ export function BackupSettings() {
       <section className="card">
         <h3 className="card-title">备份存储</h3>
         <p>
-          在定时任务中选择「系统备份」，可为每个目标指定目录和保留份数。云端只接收加密文件。
+          在定时任务中选择「系统备份」，可为每个目标指定目录和保留份数。各云端目标默认加密，可在任务中单独调整。
         </p>
         <label>
           管理员密码（每次修改或测试后清空）
@@ -424,7 +439,7 @@ export function BackupSettings() {
         </label>
         {notice === "admin" && <p role="status">{msg}</p>}
         <b>备份密码 · {s?.password_set ? "已设置" : s?.recipient ? "沿用旧公钥" : "未设置"}</b>
-        <p>云端和勾选加密的本地备份共用此密码。请使用独立的长密码并另行保管，忘记后无法用管理员密码重置旧文件。密码加密文件以 .enc 结尾，恢复时使用新版司辰面板程序。</p>
+        <p>勾选加密的目标共用此密码。请使用独立的长密码并另行保管，忘记后无法用管理员密码重置旧文件。密码加密文件以 .enc 结尾，恢复时使用新版司辰面板程序。</p>
         {s?.recipient && <p className="security-alert">设置密码前继续使用旧公钥。旧备份仍需原私钥，请勿删除。</p>}
         <label>新备份密码（至少 12 个字符）
           <input type="password" autoComplete="new-password" value={phrase}
