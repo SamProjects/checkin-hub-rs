@@ -571,6 +571,12 @@ export default function App() {
 
   const saveTask = async (e: React.FormEvent) => {
     e.preventDefault();
+    const setup = e.currentTarget.querySelector("[data-password-setup]");
+    if (setup) {
+      setup.scrollIntoView({ block: "center" });
+      toast("请先保存备份密码，再保存任务");
+      return;
+    }
     const mult = taskModal.jitter_unit === "h" ? 3600 : taskModal.jitter_unit === "m" ? 60 : 1;
     const maxRetries = Number(taskModal.max_retries);
     const retryCron = taskModal.retry_cron.trim();

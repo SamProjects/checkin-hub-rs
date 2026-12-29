@@ -3561,7 +3561,7 @@ async fn change_backup_store(
         .ok()
         .flatten()
         .unwrap_or_default();
-    let reused = change.action == "passphrase" && change.passphrase == change.password;
+    let reused = matches!(change.action.as_str(), "passphrase" | "init_passphrase") && change.passphrase == change.password;
     let valid = match hash.split(':').collect::<Vec<_>>().as_slice() {
         ["pbkdf2", salt, _] => derive_password(change.password, salt.to_string())
             .await

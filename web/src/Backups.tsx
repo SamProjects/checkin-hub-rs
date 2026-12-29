@@ -68,6 +68,56 @@ export function initialPlan(task: any): Plan {
     encrypt_local: false,
   };
 }
+function FirstBackupPassword({ saved }: { saved: () => void }) {
+  const [admin, setAdmin] = useState("");
+  const [phrase, setPhrase] = useState("");
+  const [repeat, setRepeat] = useState("");
+  const [error, fail] = useState("");
+  const [busy, wait] = useState(false);
+  const short = Array.from(phrase.trim()).length < 12;
+  async function save() {
+    if (!admin || short || phrase !== repeat || busy) return;
+    wait(true);
+    fail("");
+    try {
+      await api("/api/backups", {
+        method: "POST",
+        body: JSON.stringify({ action: "init_passphrase", password: admin, passphrase: phrase }),
+      });
+      saved();
+    } catch (e) {
+      fail(e instanceof Error ? e.message : "备份密码保存失败");
+    } finally {
+      setAdmin("");
+      wait(false);
+    }
+  }
+  return (
+    <div className="backup-box" data-password-setup>
+      <b>首次设置备份密码</b>
+      <small>所有加密备份任务共用此密码。请先保存密码，再保存任务。取消任务不会撤销已保存的密码。</small>
+      <label>司辰面板管理员密码
+        <input required type="password" autoComplete="current-password" value={admin}
+          onChange={e => setAdmin(e.target.value)} />
+      </label>
+      <label>新备份密码（至少 12 个字符，与管理员密码不同）
+        <input required type="password" autoComplete="new-password" value={phrase}
+          onChange={e => setPhrase(e.target.value)} />
+      </label>
+      <label>确认备份密码
+        <input required type="password" autoComplete="new-password" value={repeat}
+          onChange={e => setRepeat(e.target.value)} />
+      </label>
+      {phrase && short && <small>备份密码至少需要 12 个字符。</small>}
+      {repeat && phrase !== repeat && <strong role="alert">两次输入的密码不一致。</strong>}
+      {error && <strong role="alert">{error}</strong>}
+      <button type="button" className="btn primary" disabled={busy || !admin || short || phrase !== repeat}
+        onClick={save}>{busy ? "正在保存…" : "保存备份密码"}</button>
+      <small>请另行保管备份密码，遗忘后无法恢复对应文件。</small>
+    </div>
+  );
+}
+
 export function BackupEditor({
   plan: p,
   change,
@@ -238,13 +288,13 @@ export function BackupEditor({
       {error && <p role="alert">{error}</p>}
       <small>
         仅本地备份无需云端账户。云端备份请在「通知与设置 →
-        备份存储」添加账户并设置备份密码。云端强制加密。先在网盘创建目标目录。
+        备份存储」添加账户。云端强制加密，请先在网盘创建目标目录。
       </small>
-      {status &&
-        !status.password_set && !status.recipient &&
-        p.targets.some((t) => t.id !== "local" || p.encrypt_local) && (
-          <p className="security-alert">尚未设置备份密码，无法加密。</p>
-        )}
+      {status && p.targets.some(t => t.id !== "local" || p.encrypt_local) && (
+        status.password_set ? <b role="status">已设置备份密码，可以保存任务。</b>
+        : status.recipient ? <small>当前使用旧公钥加密。可在「备份存储」切换为密码。</small>
+        : <FirstBackupPassword saved={() => set({ ...status, password_set: true })} />
+      )}
     </div>
   );
 }

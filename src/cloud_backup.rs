@@ -570,7 +570,11 @@ pub async fn change(
 ) -> Result<()> {
     let mut stores = Stores::load(db).context("无法读取存储")?;
     match action {
-        "passphrase" => {
+        "passphrase" | "init_passphrase" => {
+            ensure!(
+                action != "init_passphrase" || (stores.passphrase.is_empty() && stores.recipient.is_empty()),
+                "已有备份加密设置，请重新打开任务确认"
+            );
             ensure!(
                 passphrase.trim().chars().count() >= 12
                     && passphrase.len() <= 512
