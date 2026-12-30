@@ -3524,6 +3524,7 @@ async fn backups(State(st): State<WebState>, headers: HeaderMap) -> Response {
 
 #[derive(Deserialize)]
 struct BackupChange {
+    #[serde(default)]
     password: String,
     action: String,
     #[serde(default)]
@@ -3555,22 +3556,25 @@ async fn change_backup_store(
     {
         return update_error(StatusCode::TOO_MANY_REQUESTS, "请在登录锁定解除后重试");
     }
-    let hash = st
-        .db
-        .get_setting("auth_password_hash")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let reused = matches!(change.action.as_str(), "passphrase" | "init_passphrase") && change.passphrase == change.password;
-    let valid = match hash.split(':').collect::<Vec<_>>().as_slice() {
-        ["pbkdf2", salt, _] => derive_password(change.password, salt.to_string())
-            .await
-            .is_some_and(|h| h == hash),
-        _ => false,
-    };
-    if !valid {
-        alerts.record(&st, ip, &user, false);
-        return update_error(StatusCode::FORBIDDEN, "请核对管理员密码，旧账户请重新登录");
+    let reused = matches!(change.action.as_str(), "passphrase" | "init_passphrase")
+        && change.passphrase == change.password;
+    if !matches!(change.action.as_str(), "add" | "test" | "delete") {
+        let hash = st
+            .db
+            .get_setting("auth_password_hash")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let valid = match hash.split(':').collect::<Vec<_>>().as_slice() {
+            ["pbkdf2", salt, _] => derive_password(change.password, salt.to_string())
+                .await
+                .is_some_and(|h| h == hash),
+            _ => false,
+        };
+        if !valid {
+            alerts.record(&st, ip, &user, false);
+            return update_error(StatusCode::FORBIDDEN, "请核对管理员密码，旧账户请重新登录");
+        }
     }
     drop(_auth);
     let Ok(_lock) = crate::cloud_backup::LOCK.try_lock() else {

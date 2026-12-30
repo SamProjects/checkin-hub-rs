@@ -372,10 +372,11 @@ export function BackupSettings() {
   }
   async function send(action: string, extra: object) {
     const add = action === "add";
-    place(add && password ? "form" : "admin");
-    if (!password) {
+    const needsAdmin = action === "passphrase";
+    place(add ? "form" : needsAdmin ? "admin" : "list");
+    if (needsAdmin && !password) {
       admin.current?.focus();
-      show(add ? "账户尚未添加。请输入司辰面板管理员密码，再点击「添加账户」。" : "请先输入管理员密码");
+      show("请先输入管理员密码");
       return;
     }
     wait(true);
@@ -383,7 +384,7 @@ export function BackupSettings() {
     try {
       await api("/api/backups", {
         method: "POST",
-        body: JSON.stringify({ action, password, ...extra }),
+        body: JSON.stringify({ action, password: needsAdmin ? password : undefined, ...extra }),
       });
       if (action === "passphrase") {
         setPhrase("");
@@ -428,7 +429,7 @@ export function BackupSettings() {
           在定时任务中选择「系统备份」，可为每个目标指定目录和保留份数。各云端目标默认加密，可在任务中单独调整。
         </p>
         <label>
-          管理员密码（每次修改或测试后清空）
+          管理员密码（仅设置备份密码或下载备份时填写）
           <input
             type="password"
             ref={admin}
@@ -550,7 +551,6 @@ export function BackupSettings() {
               )
             )}
             {oauth && input("token", "OAuth Refresh Token", true)}
-            <small>添加时需在页面顶部填写司辰面板管理员密码，与存储服务的应用密码不同。</small>
             {notice === "form" && <strong role="status">{msg}</strong>}
             <button className="btn primary" disabled={busy}>
               添加账户
