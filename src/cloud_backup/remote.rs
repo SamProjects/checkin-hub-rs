@@ -3,6 +3,44 @@ use reqwest::{Client, Method, RequestBuilder, Response, Url};
 use serde_json::{json, Value};
 use std::time::Duration;
 
+// Only messages assembled from fixed descriptions and numeric metadata may reach notifications.
+#[derive(Debug)]
+struct Diagnostic(String);
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Diagnostic {}
+
+pub(super) fn diagnostic(err: &anyhow::Error) -> Option<&str> {
+    err.downcast_ref::<Diagnostic>().map(|d| d.0.as_str())
+}
+
+fn check_status(stage: &str, res: &Response) -> Result<()> {
+    let code = res.status().as_u16();
+    if res.status().is_success() && code != 207 {
+        return Ok(());
+    }
+    let hint = match code {
+        207 => "返回多项状态，无法确认全部成功",
+        300..=399 => "服务要求跳转，请核对最终 HTTPS 地址",
+        401 => "认证失败，请核对用户名和应用密码",
+        403 => "访问被拒绝，请检查目录权限和服务限制",
+        404 => "资源不存在，请核对根地址和目标目录",
+        405 | 501 => "服务不支持或不允许此操作",
+        409 => "目录或文件冲突，请检查父目录",
+        412 => "文件已存在或已变化，已停止操作",
+        413 => "文件超过服务端大小限制",
+        423 => "资源已锁定",
+        429 => "请求过于频繁，请稍后再试",
+        507 => "存储空间不足",
+        500..=599 => "远端服务异常，请稍后再试",
+        _ => "服务未接受请求",
+    };
+    Err(Diagnostic(format!("{stage} HTTP {code}，{hint}")).into())
+}
+
 async fn read(mut res: Response) -> Result<Value> {
     ensure!(res.status().is_success(), "请求失败");
     let mut bytes = Vec::new();
@@ -144,6 +182,17 @@ impl Session {
         }
         Ok(self.client.execute(req).await?)
     }
+    async fn checked_send(&self, stage: &str, request: RequestBuilder) -> Result<Response> {
+        self.send(request).await.map_err(|err| {
+            let reason = match err.downcast_ref::<reqwest::Error>() {
+                Some(e) if e.is_timeout() => "请求超时",
+                Some(e) if e.is_connect() => "连接失败，请检查 DNS、网络和 TLS 证书",
+                Some(e) if e.is_body() => "传输中断",
+                _ => "请求失败，未收到有效响应",
+            };
+            Diagnostic(format!("{stage}：{reason}")).into()
+        })
+    }
     pub async fn upload(&self, r: &Record, path: &Path) -> Result<String> {
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(
             tokio::fs::File::open(path).await?,
@@ -197,22 +246,30 @@ impl Session {
             }
             _ => {
                 let result = self
-                    .send(upload(
-                        self.client.put(url.clone()).header("if-none-match", "*"),
-                    ))
+                    .checked_send(
+                        "上传 PUT",
+                        upload(self.client.put(url.clone()).header("if-none-match", "*")),
+                    )
                     .await?;
-                ensure!(result.status().is_success(), "上传失败");
-                let stat = self.send(self.client.head(url)).await?;
-                ensure!(
-                    stat.status().is_success()
-                        && stat.headers().get("content-length").and_then(|h| h
-                            .to_str()
-                            .ok()?
-                            .parse::<u64>()
-                            .ok())
-                            == Some(r.size),
-                    "云端长度校验失败"
-                );
+                check_status("上传 PUT", &result)?;
+                let stat = self
+                    .checked_send("上传后校验 HEAD", self.client.head(url))
+                    .await?;
+                check_status("上传后校验 HEAD", &stat)?;
+                let size = stat
+                    .headers()
+                    .get("content-length")
+                    .and_then(|h| h.to_str().ok()?.parse::<u64>().ok())
+                    .ok_or_else(|| {
+                        Diagnostic("上传后校验 HEAD：未返回有效 Content-Length".into())
+                    })?;
+                if size != r.size {
+                    return Err(Diagnostic(format!(
+                        "上传后校验 HEAD：本地 {} 字节，远端 {size} 字节",
+                        r.size
+                    ))
+                    .into());
+                }
                 Ok(stat
                     .headers()
                     .get("etag")
@@ -235,27 +292,31 @@ impl Session {
             }
             _ => {
                 let url = self.url(&r.name);
-                let stat = self.send(self.client.head(url.clone())).await?;
+                let stat = self
+                    .checked_send("清理前校验 HEAD", self.client.head(url.clone()))
+                    .await?;
                 if stat.status() == 404 {
                     return Ok(());
                 }
-                ensure!(
-                    stat.status().is_success()
-                        && !r.object.is_empty()
-                        && stat.headers().get("etag").and_then(|h| h.to_str().ok())
-                            == Some(r.object.as_str()),
-                    "文件已被替换或无 ETag"
-                );
+                check_status("清理前校验 HEAD", &stat)?;
+                if r.object.is_empty()
+                    || stat.headers().get("etag").and_then(|h| h.to_str().ok())
+                        != Some(r.object.as_str())
+                {
+                    return Err(Diagnostic(
+                        "清理前校验 HEAD：ETag 缺失或已变化，保留旧文件".into(),
+                    )
+                    .into());
+                }
                 self.client
                     .request(Method::DELETE, url)
                     .header("if-match", &r.object)
             }
         };
-        let result = self.send(req).await?;
-        ensure!(
-            result.status().is_success() || result.status() == 404,
-            "未能清理旧备份"
-        );
+        let result = self.checked_send("清理 DELETE", req).await?;
+        if result.status() != 404 {
+            check_status("清理 DELETE", &result)?;
+        }
         Ok(())
     }
 }
@@ -270,11 +331,14 @@ impl Session {
                 .get("https://graph.microsoft.com/v1.0/me/drive/root"),
             "webdav" => self
                 .client
-                .request(Method::from_bytes(b"PROPFIND")?, self.base.clone())
+                .request(Method::from_bytes(b"PROPFIND")?, self.url(""))
                 .header("Depth", "0"),
             _ => self.client.head(self.base.clone()),
         };
-        ensure!(self.send(request).await?.status().is_success(), "连接失败");
+        let result = self.checked_send("测试连接", request).await?;
+        if result.status() != 207 || self.store.kind != "webdav" {
+            check_status("测试连接", &result)?;
+        }
         Ok(())
     }
 }
@@ -348,6 +412,21 @@ impl Session {
 mod tests {
     use super::*;
     use axum::{body::Bytes, http::HeaderMap, routing::put, Router};
+    #[test]
+    fn safe_http_diagnostics() {
+        for code in [401, 403, 404, 409, 413, 423, 429, 507] {
+            let response = axum::http::Response::builder()
+                .status(code)
+                .header("location", "https://private.invalid/token")
+                .body("private error")
+                .unwrap();
+            let err = check_status("上传 PUT", &Response::from(response)).unwrap_err();
+            let text = diagnostic(&err).unwrap();
+            assert!(text.contains(&format!("上传 PUT HTTP {code}")));
+            assert!(!text.contains("private"));
+        }
+        assert!(diagnostic(&anyhow::anyhow!("private")).is_none());
+    }
     #[tokio::test]
     async fn drive_uploads_validate_remote_metadata() -> Result<()> {
         use axum::{routing::post, Json};

@@ -476,6 +476,7 @@ pub async fn run(
                     }
                 })
                 .unwrap_or("请检查权限、路径、空间及校验结果");
+            let reason = remote::diagnostic(&e).unwrap_or(reason);
             messages.push(format!("{alias}：失败，{reason}"));
             continue;
         }
@@ -488,6 +489,7 @@ pub async fn run(
             .cloned()
             .collect();
         let mut clean = true;
+        let mut detail = String::new();
         for entry in old {
             if !entry.name.starts_with(&format!("checkin-{}-", task.id))
                 || entry.name.contains(['/', '\\'])
@@ -496,7 +498,17 @@ pub async fn run(
                 continue;
             }
             let removed = if let Some(c) = &session {
-                c.remove(&entry).await.is_ok()
+                match c.remove(&entry).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        if detail.is_empty() {
+                            if let Some(reason) = remote::diagnostic(&e) {
+                                detail = format!("，{reason}");
+                            }
+                        }
+                        false
+                    }
+                }
             } else {
                 let path = backup::private_path(&data, &t.path)?.join(&entry.name);
                 tokio::task::spawn_blocking(move || match fs::symlink_metadata(&path) {
@@ -516,7 +528,7 @@ pub async fn run(
         }
         db.set_setting(&history_key(task.id), &serde_json::to_string(&records)?)?;
         messages.push(format!(
-            "{alias}：{}",
+            "{alias}：{}{detail}",
             if clean {
                 "成功"
             } else {
@@ -583,7 +595,8 @@ pub async fn change(
     match action {
         "passphrase" | "init_passphrase" => {
             ensure!(
-                action != "init_passphrase" || (stores.passphrase.is_empty() && stores.recipient.is_empty()),
+                action != "init_passphrase"
+                    || (stores.passphrase.is_empty() && stores.recipient.is_empty()),
                 "已有备份加密设置，请重新打开任务确认"
             );
             ensure!(
@@ -631,7 +644,13 @@ pub async fn change(
             return tokio::time::timeout(std::time::Duration::from_secs(40), test)
                 .await
                 .context("连接超时")?
-                .map_err(|_| anyhow::anyhow!("连接失败，请检查授权、访问地址及目录读取权限"));
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "{}",
+                        remote::diagnostic(&e)
+                            .unwrap_or("连接失败，请检查授权、访问地址及目录读取权限")
+                    )
+                });
         }
         _ => anyhow::bail!("无效操作"),
     }
@@ -828,9 +847,8 @@ mod tests {
     use super::*;
     #[test]
     fn cloud_backup_defaults_to_encrypted_per_destination() {
-        let mut target: Destination = serde_json::from_str(
-            r#"{"id":"cloud","path":"","keep":7}"#,
-        ).unwrap();
+        let mut target: Destination =
+            serde_json::from_str(r#"{"id":"cloud","path":"","keep":7}"#).unwrap();
         assert!(target.encrypted(false));
         target.plain_cloud = true;
         assert!(!target.encrypted(true));
