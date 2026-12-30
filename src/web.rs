@@ -2379,6 +2379,18 @@ fn installed_update_status() -> UpdateStatus {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
+    if !crate::updater::supervisor::supervised() {
+        return UpdateStatus::Disabled;
+    }
+    if let Some(work) = crate::updater::supervisor::personal_dir() {
+        if work.join("request").is_dir() {
+            return UpdateStatus::Pending;
+        }
+        return fs::read_to_string(work.join("status"))
+            .ok()
+            .and_then(|s| UpdateStatus::parse(s.trim()))
+            .unwrap_or(UpdateStatus::Disabled);
+    }
     let root_owned_file = |path: &Path, mode| {
         fs::symlink_metadata(path).is_ok_and(|meta| {
             meta.is_file() && (meta.uid(), meta.gid()) == (0, 0) && meta.mode() & 0o7777 == mode
@@ -2415,7 +2427,6 @@ fn installed_update_status() -> UpdateStatus {
             || inbox.mode() & 0o7777 != 0o700
             || !root_owned_file(&panel_bin, 0o755)
             || !root_owned_file(&bin_dir.join("version"), 0o644)
-            || !root_owned_file(&root.join("update-trigger.sh"), 0o755)
         {
             return None;
         }
@@ -2544,7 +2555,9 @@ struct UpdateConfirmation {
 fn publish_update(version: &str) -> anyhow::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let request = std::path::Path::new(UPDATE_REQUEST);
+    let request = crate::updater::supervisor::personal_dir()
+        .map(|dir| dir.join("request"))
+        .unwrap_or_else(|| std::path::PathBuf::from(UPDATE_REQUEST));
     let approved = request.with_file_name("approved-version");
     let temporary = request.with_file_name(format!(".approved-{}", random_hex(16)));
     let result = (|| -> anyhow::Result<()> {

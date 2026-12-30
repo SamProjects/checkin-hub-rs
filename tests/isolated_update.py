@@ -6,6 +6,7 @@ docker run --rm --network none -v "$PWD:/fixtures:ro" python:3.12-slim \
     python /fixtures/tests/isolated_update.py /fixtures/target/debug/checkin-hub-rs
 """
 
+import fcntl
 import json
 import os
 import shutil
@@ -92,6 +93,10 @@ class IsolatedUpdateTest(unittest.TestCase):
     def switched(self, next_version):
         # Model the persisted state after the atomic rename, before service restart
         # and health verification. The old executable remains linked in the journal.
+        # A legacy trigger owns the lock through restart and verification.
+        trigger = (ROOT / ".update-trigger.lock").open("a")
+        self.addCleanup(trigger.close)
+        fcntl.flock(trigger, fcntl.LOCK_EX)
         os.link(PROGRAM, WORK / "backup")
         state = {"Switching": {"current": "0.0.0", "next": next_version}}
         put(WORK / "transaction", json.dumps(state).encode(), 0o600, SYSTEM)
@@ -203,6 +208,21 @@ class IsolatedUpdateTest(unittest.TestCase):
             self.assertEqual((BIN / "status").read_text().strip(), "success")
             self.assertFalse((WORK / "transaction").exists())
             self.assertFalse((WORK / "backup").exists())
+
+    def test_builtin_trigger_without_cron(self):
+        shutil.copyfile(APP_BINARY, PROGRAM)
+        with self.running_daemon(DEFAULT_PORT):
+            if not (WORK / "supervisor").exists():
+                self.skipTest("requires embedded public key")
+            put(INBOX / "approved-version", b"0.0.0", 0o600, SERVICE)
+            directory(INBOX / "request", 0o700, SERVICE)
+            for _ in range(60):
+                if (BIN / "status").read_text().strip() == "failed":
+                    break
+                time.sleep(0.1)
+            self.assertFalse((INBOX / "request").exists())
+            self.assertEqual((BIN / "status").read_text().strip(), "failed")
+            self.assertFalse((WORK / "transaction").exists())
 
     def test_default_port_verify(self):
         self.verify_success(DEFAULT_PORT)

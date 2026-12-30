@@ -1,3 +1,4 @@
+pub mod supervisor;
 use super::{download, service_command};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -109,6 +110,14 @@ fn remove_if_present(path: &Path) -> Result<()> {
 }
 
 impl Installation {
+    fn state_dir(&self) -> &Path {
+        if self.work.ends_with(".sichen-update") {
+            &self.work
+        } else {
+            &self.bin
+        }
+    }
+
     fn open(root: &Path, service_ids: &str) -> Result<Self> {
         // SAFETY: these credential syscalls have no arguments.
         ensure!(
@@ -190,7 +199,7 @@ impl Installation {
 
     fn status(&self, value: &str) -> Result<()> {
         self.publish(
-            &self.bin.join("status"),
+            &self.state_dir().join("status"),
             format!("{value}\n").as_bytes(),
             0o644,
         )
@@ -198,7 +207,7 @@ impl Installation {
 
     fn save_version(&self, value: &str) -> Result<()> {
         self.publish(
-            &self.bin.join("version"),
+            &self.state_dir().join("version"),
             format!("{value}\n").as_bytes(),
             0o644,
         )
@@ -288,7 +297,7 @@ impl Installation {
         let approved = approved.context("cannot read approved upgrade version")?;
         cleanup.context("cannot consume approved upgrade version")?;
 
-        let saved = read_small(&self.bin.join("version"))?;
+        let saved = read_small(&self.state_dir().join("version"))?;
         let current = saved.strip_suffix('\n').unwrap_or(&saved);
         let old = version(current)?;
         let new = version(&approved)?;
@@ -397,6 +406,13 @@ pub async fn ready(expected: &str, port: u16) -> Result<()> {
 
 pub async fn run(service_ids: &str, port: Option<u16>) -> Result<u8> {
     let installation = Installation::open(Path::new(INSTALL_ROOT), service_ids)?;
+    // Legacy cron may still be installed. Leave active supervision to the service.
+    if port.is_none()
+        && installation.journal()?.is_none()
+        && supervisor::exclusive(&installation.work.join("supervisor"))?.is_none()
+    {
+        return Ok(0);
+    }
     let Some(_lock) = installation.lock()? else {
         return Ok(0);
     };

@@ -189,6 +189,12 @@ fn main() -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     privilege::apply(cli.run_as.as_deref())?;
+    #[cfg(target_os = "linux")]
+    if let Commands::Daemon { host, port } = &command {
+        if let Some(code) = updater::supervisor::personal(host, *port, &cli.config)? {
+            std::process::exit(code.into());
+        }
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

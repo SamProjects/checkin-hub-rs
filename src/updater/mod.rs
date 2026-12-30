@@ -1,5 +1,6 @@
 mod download;
 mod transaction;
+pub use transaction::supervisor;
 
 use crate::{port, privilege};
 use anyhow::{bail, ensure, Result};
@@ -17,6 +18,11 @@ pub fn run(args: &[String]) -> Result<u8> {
     match (command.as_str(), rest) {
         ("start", [host]) => {
             let _: std::net::IpAddr = host.parse()?;
+            if unsafe { libc::geteuid() } == 0 && download::public_key().is_ok() {
+                if let Some(code) = supervisor::managed(ids, host)? {
+                    return Ok(code);
+                }
+            }
             privilege::apply(Some(ids))?;
             return Err(Command::new(PROGRAM)
                 .current_dir(INSTALL_ROOT)
@@ -75,6 +81,13 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 
 fn service_command(ids: &str) -> Result<Command> {
     let (uid, gid) = privilege::parse_ids(ids)?;
+    if unsafe { libc::geteuid() } != 0 {
+        ensure!(
+            unsafe { (libc::geteuid(), libc::getegid()) } == (uid, gid),
+            "unexpected service identity"
+        );
+        return Ok(Command::new("/proc/self/exe"));
+    }
     let mut command = Command::new(PROGRAM);
     command.env_clear().current_dir(INSTALL_ROOT);
     // SAFETY: use only direct credential syscalls in the child between fork and exec.

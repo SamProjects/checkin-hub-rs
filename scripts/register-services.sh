@@ -9,7 +9,6 @@ register_services() (
     program=$app/bin/checkin-hub-rs
     trigger=$app/update-trigger.sh
     name=checkin-hub-rs
-    update=$name-update
     systemctl=/usr/bin/systemctl
 
     die() {
@@ -110,18 +109,13 @@ register_services() (
     if [ -f /etc/openwrt_release ]; then
         platform=openwrt
         trusted_dir /etc/init.d
-        trusted_dir /etc/crontabs
         primary=/etc/init.d/$name
-        cron=/etc/crontabs/root
-        trusted_file /etc/init.d/cron
     else
         platform=systemd
         trusted_dir /etc/systemd
         trusted_dir /etc/systemd/system
         [ -x "$systemctl" ] && [ -d /run/systemd/system ] || die '找不到运行中的 systemd。'
         primary=/etc/systemd/system/$name.service
-        update_service=/etc/systemd/system/$update.service
-        update_timer=/etc/systemd/system/$update.timer
     fi
 
     backup=$(mktemp -d "$app/.service-registration.XXXXXX")
@@ -130,8 +124,6 @@ register_services() (
     keep_backup=no
     old_running=no
     old_enabled=no
-    timer_running=no
-    timer_enabled=no
 
     finish() {
         result=$?
@@ -143,8 +135,7 @@ register_services() (
                     "$primary" stop 8>&- 9>&-
                     "$primary" disable 8>&- 9>&-
                 else
-                    "$systemctl" disable --now "$update.timer" "$name.service" 8>&- 9>&-
-                    "$systemctl" stop "$update.service" 8>&- 9>&-
+                    "$systemctl" disable --now "$name.service" 8>&- 9>&-
                 fi
             fi
             restored=yes
@@ -156,28 +147,22 @@ register_services() (
             if [ "$platform" = openwrt ]; then
                 if [ "$replacing" = yes ]; then
                     restore_file "$primary" || restored=no
-                    restore_file "$cron" || restored=no
-                    /etc/init.d/cron restart 8>&- 9>&-
                 fi
                 if [ "$old_enabled" = yes ]; then "$primary" enable 8>&- 9>&-; fi
                 if [ "$restored" = yes ] && [ "$old_running" = yes ]; then "$primary" start 8>&- 9>&-; fi
             else
                 if [ "$replacing" = yes ]; then
                     restore_file "$primary" || restored=no
-                    restore_file "$update_service" || restored=no
-                    restore_file "$update_timer" || restored=no
                     "$systemctl" daemon-reload 8>&- 9>&-
                 fi
                 if [ "$old_enabled" = yes ]; then "$systemctl" enable "$name.service" 8>&- 9>&-; fi
-                if [ "$timer_enabled" = yes ]; then "$systemctl" enable "$update.timer" 8>&- 9>&-; fi
                 if [ "$restored" = yes ]; then
                     if [ "$old_running" = yes ]; then "$systemctl" start "$name.service" 8>&- 9>&-; fi
-                    if [ "$timer_running" = yes ]; then "$systemctl" start "$update.timer" 8>&- 9>&-; fi
                 fi
             fi
         fi
         if [ "$keep_backup" = yes ]; then
-            printf '旧服务定义和定时配置备份：%s\n' "$backup"
+            printf '旧服务定义备份：%s\n' "$backup"
         else
             rm -rf "$backup"
         fi
@@ -198,7 +183,6 @@ register_services() (
         fi
     fi
     if [ "$platform" = openwrt ]; then
-        backup_file "$cron"
         if [ -f "$primary" ]; then
             if "$primary" enabled 8>&- 9>&-; then old_enabled=yes; fi
             if "$primary" running 8>&- 9>&-; then old_running=yes; fi
@@ -217,10 +201,6 @@ start_service() {
     procd_close_instance
 }
 SERVICE
-        if [ -f "$cron" ]; then
-            awk '!/# checkin-hub-rs (openwrt updater|update trigger)$/' "$cron" > "$backup/new-cron"
-        fi
-        printf '%s\n' "* * * * * $trigger $service_ids # checkin-hub-rs update trigger" >> "$backup/new-cron"
         restore=yes
         if [ -f "$primary" ]; then
             "$primary" stop 8>&- 9>&-
@@ -231,21 +211,15 @@ SERVICE
         replacing=yes
         chmod 0755 "$backup/new-primary"
         mv -f "$backup/new-primary" "$primary"
-        mv -f "$backup/new-cron" "$cron"
         "$primary" enable 8>&- 9>&-
         "$primary" start 8>&- 9>&- ||
             die 'procd 无法启动新服务，正在恢复旧服务配置。'
         check_ready
         "$primary" running 8>&- 9>&- ||
             die 'procd 未报告新服务正在运行，正在恢复旧服务配置。'
-        /etc/init.d/cron restart 8>&- 9>&-
     else
-        backup_file "$update_service"
-        backup_file "$update_timer"
         if "$systemctl" is-active --quiet "$name.service" 8>&- 9>&-; then old_running=yes; fi
         if "$systemctl" is-enabled --quiet "$name.service" 8>&- 9>&-; then old_enabled=yes; fi
-        if "$systemctl" is-active --quiet "$update.timer" 8>&- 9>&-; then timer_running=yes; fi
-        if "$systemctl" is-enabled --quiet "$update.timer" 8>&- 9>&-; then timer_enabled=yes; fi
 
         cat > "$backup/new-primary" <<SERVICE
 [Unit]
@@ -260,45 +234,19 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 SERVICE
-        cat > "$backup/new-service" <<SERVICE
-[Unit]
-Description=Handle queued Checkin Hub upgrades
-
-[Service]
-Type=oneshot
-ExecStart=$trigger $service_ids
-SERVICE
-        cat > "$backup/new-timer" <<'TIMER'
-[Unit]
-Description=Check for queued Checkin Hub upgrades each minute
-
-[Timer]
-OnBootSec=1min
-OnCalendar=*-*-* *:*:00
-AccuracySec=1s
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-TIMER
         restore=yes
-        if [ -f "$update_timer" ]; then "$systemctl" stop "$update.timer" 8>&- 9>&-; fi
-        if [ -f "$update_service" ]; then "$systemctl" stop "$update.service" 8>&- 9>&-; fi
         if [ -f "$primary" ]; then "$systemctl" stop "$name.service" 8>&- 9>&-; fi
         if [ "$managed" = yes ]; then activate_installation; fi
         check_program
         replacing=yes
-        chmod 0644 "$backup/new-primary" "$backup/new-service" "$backup/new-timer"
+        chmod 0644 "$backup/new-primary"
         mv -f "$backup/new-primary" "$primary"
-        mv -f "$backup/new-service" "$update_service"
-        mv -f "$backup/new-timer" "$update_timer"
         "$systemctl" daemon-reload 8>&- 9>&-
         "$systemctl" enable --now "$name.service" 8>&- 9>&- ||
             die 'systemd 无法启动新服务，正在恢复旧服务配置。'
         check_ready
         "$systemctl" is-active --quiet "$name.service" 8>&- 9>&- ||
             die 'systemd 未报告新服务正在运行，正在恢复旧服务配置。'
-        "$systemctl" enable --now "$update.timer" 8>&- 9>&-
     fi
     if [ -f "$backup/${primary##*/}" ]; then
         keep_backup=yes
