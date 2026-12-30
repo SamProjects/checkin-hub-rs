@@ -710,3 +710,7 @@ pre.log-pre {
     width: max-content;
   }
 }
+
+.backup-line .connection-result { flex: 0 0 100%; text-align: end; }
+.backup-line .connection-result.success { color: var(--success); }
+.backup-line .connection-result.error { color: var(--danger); }

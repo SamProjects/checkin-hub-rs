@@ -370,7 +370,26 @@ export function BackupSettings() {
       pass("");
     }
   }
+  const [connection, setConnection] = useState<{
+    id: string;
+    state: "pending" | "success" | "error";
+    message: string;
+  }>();
+  async function testConnection(id: string) {
+    wait(true);
+    show("");
+    setConnection({ id, state: "pending", message: "正在测试连接…" });
+    try {
+      await api("/api/backups", { method: "POST", body: JSON.stringify({ action: "test", id }) });
+      setConnection({ id, state: "success", message: "连接成功。请运行备份任务验证写入权限。" });
+    } catch (error) {
+      setConnection({ id, state: "error", message: error instanceof Error ? error.message : "连接失败" });
+    } finally {
+      wait(false);
+    }
+  }
   async function send(action: string, extra: object) {
+    setConnection(undefined);
     const add = action === "add" || action === "edit";
     const needsAdmin = action === "passphrase";
     place(add ? "form" : needsAdmin ? "admin" : "list");
@@ -395,9 +414,7 @@ export function BackupSettings() {
         edit({ kind: form.kind });
         if (addPanel.current) addPanel.current.open = false;
         show(action === "edit" ? "账户已更新，原任务绑定已保留。" : "账户已添加，建议先测试连接。");
-      } else show(
-        action === "test" ? "连接成功，写入权限请用备份任务验证" : "操作已完成",
-      );
+      } else show("操作已完成");
       await load(add);
       if (add) addPanel.current?.scrollIntoView({ block: "center" });
     } catch (e: any) {
@@ -488,7 +505,8 @@ export function BackupSettings() {
             <button
               className="btn sm"
               disabled={busy}
-              onClick={() => send("test", { id: a.id })}
+              aria-describedby={connection?.id === a.id ? `connection-${a.id}` : undefined}
+              onClick={() => testConnection(a.id)}
             >
               测试连接
             </button>
@@ -502,6 +520,11 @@ export function BackupSettings() {
             >
               移除
             </button>
+            {connection?.id === a.id && (
+              <p id={`connection-${a.id}`} className={`connection-result ${connection.state}`} role="status">
+                {connection.message}
+              </p>
+            )}
           </div>
         ))}
         {notice === "list" && <p role="status">{msg}</p>}
