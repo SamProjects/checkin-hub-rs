@@ -111,16 +111,52 @@ impl Stores {
     pub fn save(&self, db: &Database) -> Result<()> {
         db.set_setting(KEY, &serde_json::to_string(self)?)
     }
-    pub fn add(&mut self, mut a: Store) -> Result<()> {
+    fn edit(&mut self, id: &str, mut a: Store) -> Result<()> {
+        let index = self
+            .accounts
+            .iter()
+            .position(|v| v.id == id)
+            .context("未找到存储账户")?;
+        let old = &self.accounts[index];
+        ensure!(old.kind == a.kind, "请新增账户以切换服务类型");
+        let changed = old.endpoint != a.endpoint
+            || old.user != a.user
+            || old.bucket != a.bucket
+            || old.region != a.region;
+        if !changed {
+            if a.secret.is_empty() {
+                a.secret.clone_from(&old.secret);
+            }
+            if a.token.is_empty() {
+                a.token.clone_from(&old.token);
+            }
+        } else {
+            ensure!(
+                !a.secret.is_empty() || a.kind == "onedrive",
+                "修改服务地址、账户或存储桶后，请重新输入服务凭证"
+            );
+        }
+        a.id = id.to_owned();
+        self.validate_account(&a, Some(id))?;
+        self.accounts[index] = a;
+        Ok(())
+    }
+    fn validate_account(&self, a: &Store, skip: Option<&str>) -> Result<()> {
         ensure!(
-            self.accounts.len() < 32
-                && !a.name.trim().is_empty()
+            !a.name.trim().is_empty()
                 && a.name.len() <= 128
                 && !a.name.chars().any(char::is_control)
-                && !self.accounts.iter().any(|v| v.name == a.name),
+                && !self
+                    .accounts
+                    .iter()
+                    .any(|v| Some(v.id.as_str()) != skip && v.name == a.name),
             "名称无效、重复或存储数量已达上限"
         );
-        a.validate()?;
+        a.validate()
+    }
+    pub fn add(&mut self, mut a: Store) -> Result<()> {
+        ensure!(self.accounts.len() < 32, "存储数量已达上限");
+        self.validate_account(&a, None)?;
         a.id = format!("{:032x}", rand::random::<u128>());
         self.accounts.push(a);
         Ok(())
@@ -561,7 +597,7 @@ pub fn overview(db: &Database) -> Result<serde_json::Value> {
     let accounts: Vec<_> = stores
         .accounts
         .iter()
-        .map(|s| serde_json::json!({"name":s.name,"kind":s.kind,"id":s.id}))
+        .map(|s| serde_json::json!({"name":s.name,"kind":s.kind,"id":s.id,"endpoint":s.endpoint,"user":s.user,"bucket":s.bucket,"region":s.region}))
         .collect();
     let mut rows = vec![];
     for task in db
@@ -618,6 +654,7 @@ pub async fn change(
             stores.recipient = recipient;
         }
         "add" => stores.add(account)?,
+        "edit" => stores.edit(id, account)?,
         "delete" => {
             ensure!(
                 !db.list_tasks()?
@@ -845,6 +882,31 @@ pub async fn download(db: &Database, data: &Path, id: &str) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edit_keeps_binding_and_scopes_credentials() -> Result<()> {
+        let mut stores = Stores::default();
+        stores.add(Store {
+            kind: "webdav".into(),
+            name: "original".into(),
+            user: "example".into(),
+            endpoint: "https://example.org/dav/".into(),
+            secret: "fixture".into(),
+            ..Default::default()
+        })?;
+        let mut edit = stores.accounts[0].clone();
+        let id = edit.id.clone();
+        edit.name = "renamed".into();
+        edit.secret.clear();
+        stores.edit(&id, edit.clone())?;
+        assert_eq!(stores.accounts[0].secret, "fixture");
+        edit.endpoint = "https://example.net/dav/".into();
+        assert!(stores.edit(&id, edit.clone()).is_err());
+        edit.secret = "new".into();
+        stores.edit(&id, edit)?;
+        assert_eq!(stores.accounts[0].id, id);
+        assert_eq!(stores.accounts[0].secret, "new");
+        Ok(())
+    }
     #[test]
     fn cloud_backup_defaults_to_encrypted_per_destination() {
         let mut target: Destination =

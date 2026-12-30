@@ -22,7 +22,7 @@ const providers: Record<string, string> = {
   oss: "阿里云 OSS",
   cos: "腾讯云 COS",
 };
-type Account = { name: string; id: string; kind: string };
+type Account = { name: string; id: string; kind: string; endpoint: string; user: string; region: string; bucket: string };
 type Target = { id: string; path: string; keep: number; plain_cloud?: boolean };
 type Plan = {
   before_update?: boolean;
@@ -331,7 +331,7 @@ export function BackupSettings() {
         set(v);
 
       })
-      .catch((e) => show(added ? "账户已添加，但列表刷新失败，请刷新页面核对，勿重复添加。" : e.message));
+      .catch((e) => show(added ? "账户已保存，但列表刷新失败，请刷新页面核对，勿重复添加。" : e.message));
   useEffect(() => {
     void load();
   }, []);
@@ -371,7 +371,7 @@ export function BackupSettings() {
     }
   }
   async function send(action: string, extra: object) {
-    const add = action === "add";
+    const add = action === "add" || action === "edit";
     const needsAdmin = action === "passphrase";
     place(add ? "form" : needsAdmin ? "admin" : "list");
     if (needsAdmin && !password) {
@@ -394,7 +394,7 @@ export function BackupSettings() {
         place("list");
         edit({ kind: form.kind });
         if (addPanel.current) addPanel.current.open = false;
-        show("账户已添加，建议先测试连接。");
+        show(action === "edit" ? "账户已更新，原任务绑定已保留。" : "账户已添加，建议先测试连接。");
       } else show(
         action === "test" ? "连接成功，写入权限请用备份任务验证" : "操作已完成",
       );
@@ -407,13 +407,17 @@ export function BackupSettings() {
       pass("");
     }
   }
+  const original = s?.accounts.find(a => a.id === form.id);
+  const changed = original && (original.user !== form.user || original.endpoint !== form.endpoint
+    || original.region !== form.region || original.bucket !== form.bucket);
   const oauth = ["google", "onedrive"].includes(form.kind);
   const bucket = ["oss", "cos", "s3"].includes(form.kind);
   const input = (id: string, label: string, secret = false) => (
     <label>
       {label}
       <input
-        required
+        required={!secret || !original || changed}
+        placeholder={secret && original && !changed ? "留空保留原凭证" : undefined}
         type={secret ? "password" : "text"}
         autoComplete="off"
         value={form[id] || ""}
@@ -473,6 +477,14 @@ export function BackupSettings() {
             <b>
               {a.name} · {providers[a.kind]}
             </b>
+            <button className="btn sm" disabled={busy} onClick={() => {
+              edit({ ...a });
+              show("");
+              if (addPanel.current) {
+                addPanel.current.open = true;
+                addPanel.current.scrollIntoView({ block: "start" });
+              }
+            }}>编辑</button>
             <button
               className="btn sm"
               disabled={busy}
@@ -482,7 +494,7 @@ export function BackupSettings() {
             </button>
             <button
               className="btn sm"
-              disabled={busy}
+              disabled={busy || form.id === a.id}
               onClick={() =>
                 confirm("移除账户？云端文件将保留。") &&
                 send("delete", { id: a.id })
@@ -494,16 +506,18 @@ export function BackupSettings() {
         ))}
         {notice === "list" && <p role="status">{msg}</p>}
         <details ref={addPanel}>
-          <summary>＋ 添加存储账户</summary>
+          <summary>{form.id ? "编辑存储账户" : "＋ 添加存储账户"}</summary>
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              void send("add", { account: form });
+              if (changed && !confirm("现有任务将使用更新后的存储配置。原位置的备份不会自动搬移，确认保存？")) return;
+              void send(form.id ? "edit" : "add", { id: form.id, account: form });
             }}
           >
             <label>
               存储服务
               <select
+                disabled={!!form.id}
                 value={form.kind}
                 onChange={(e) => edit({ kind: e.target.value })}
               >
@@ -551,10 +565,12 @@ export function BackupSettings() {
               )
             )}
             {oauth && input("token", "OAuth Refresh Token", true)}
+            {form.id && <small>{changed ? "连接信息已更改，请重新输入存储服务凭证。" : "密码、密钥和令牌不会回显，留空保留原凭证。"}</small>}
             {notice === "form" && <strong role="status">{msg}</strong>}
             <button className="btn primary" disabled={busy}>
-              添加账户
+              {form.id ? "保存修改" : "添加账户"}
             </button>
+            {form.id && <button type="button" className="btn" disabled={busy} onClick={() => { edit({kind: form.kind}); show(""); if (addPanel.current) addPanel.current.open = false; }}>取消编辑</button>}
           </form>
         </details>
       </section>

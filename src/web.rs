@@ -3558,7 +3558,7 @@ async fn change_backup_store(
     }
     let reused = matches!(change.action.as_str(), "passphrase" | "init_passphrase")
         && change.passphrase == change.password;
-    if !matches!(change.action.as_str(), "add" | "test" | "delete") {
+    if !matches!(change.action.as_str(), "add" | "edit" | "test" | "delete") {
         let hash = st
             .db
             .get_setting("auth_password_hash")
