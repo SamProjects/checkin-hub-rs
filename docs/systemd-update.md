@@ -6,14 +6,13 @@
 sudo ./install.sh
 ```
 
-安装器将程序放在 `/opt/checkin-hub-rs/bin/checkin-hub-rs` 并注册面板服务与更新定时器。面板以非 root 服务 UID/GID 运行，使用配置指定的数据与插件目录。systemd 定期检查面板提交的升级请求，发现待处理请求时才下载。更新使用同一程序的维护命令，以非 root 服务身份下载，以管理员权限核对签名并替换主程序。
+安装器将程序放在 `/opt/checkin-hub-rs/bin/checkin-hub-rs` 并注册面板服务。面板以非 root 服务 UID/GID 运行，使用配置指定的数据与插件目录。同一程序的监督进程每两秒检查本地请求，无需 cron 或 systemd 定时器，发现待处理请求时才下载。更新使用同一程序的维护命令，以非 root 服务身份下载，以管理员权限核对签名并替换主程序。
 
 新安装的配置示例使用 5701 端口。仅需本机访问时可添加 `--host 127.0.0.1`。旧配置没有 `[global].port` 时继续使用 5700，显式的 `daemon --port` 参数优先。
 
 ```sh
 systemctl status checkin-hub-rs.service
-systemctl list-timers checkin-hub-rs-update.timer
-journalctl -u checkin-hub-rs-update.service
+journalctl -u checkin-hub-rs.service
 ```
 
 ## 从旧版迁移
