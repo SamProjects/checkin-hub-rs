@@ -193,7 +193,57 @@ impl Session {
             Diagnostic(format!("{stage}：{reason}")).into()
         })
     }
+    async fn ensure_dav_folder(&self, folder: &str) -> Result<()> {
+        if self.store.kind != "webdav" || folder.is_empty() {
+            return Ok(());
+        }
+        // Probe from the leaf up, never creating the configured account root.
+        let mut url = self.url("");
+        let mut missing = Vec::new();
+        for _ in folder.split('/') {
+            let probe = self
+                .client
+                .request(Method::from_bytes(b"PROPFIND")?, url.clone())
+                .header("Depth", "0");
+            let res = self.checked_send("检查目录 PROPFIND", probe).await?;
+            match res.status().as_u16() {
+                200 | 207 => break,
+                404 | 409 => missing.push(url.clone()),
+                // Some write-only endpoints accept PUT but not PROPFIND.
+                405 | 501 if missing.is_empty() => return Ok(()),
+                _ => {
+                    check_status("检查目录 PROPFIND", &res)?;
+                    break;
+                }
+            }
+            url.path_segments_mut()
+                .unwrap()
+                .pop_if_empty()
+                .pop()
+                .push("");
+        }
+        for url in missing.into_iter().rev() {
+            let mk = self
+                .client
+                .request(Method::from_bytes(b"MKCOL")?, url.clone());
+            let res = self.checked_send("创建目录 MKCOL", mk).await?;
+            if res.status() == 405 {
+                // Another client may have created this collection after the probe.
+                let probe = self
+                    .client
+                    .request(Method::from_bytes(b"PROPFIND")?, url)
+                    .header("Depth", "0");
+                let check = self.checked_send("复查目录 PROPFIND", probe).await?;
+                if matches!(check.status().as_u16(), 200 | 207) {
+                    continue;
+                }
+            }
+            check_status("创建目录 MKCOL", &res)?;
+        }
+        Ok(())
+    }
     pub async fn upload(&self, r: &Record, path: &Path) -> Result<String> {
+        self.ensure_dav_folder(&r.folder).await?;
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(
             tokio::fs::File::open(path).await?,
         ));
@@ -426,6 +476,68 @@ mod tests {
             assert!(!text.contains("private"));
         }
         assert!(diagnostic(&anyhow::anyhow!("private")).is_none());
+    }
+    #[tokio::test]
+    async fn dav_creates_missing_folders_in_order() -> Result<()> {
+        use axum::http::{StatusCode, Uri};
+        use std::sync::{Arc, Mutex};
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let app = Router::new().fallback(move |method: Method, uri: Uri, headers: HeaderMap| {
+            let log = log.clone();
+            async move {
+                let mut log = log.lock().unwrap();
+                let path = uri.path();
+                let created = log.contains(&format!("MKCOL {path}"));
+                log.push(format!("{method} {path}"));
+                match method.as_str() {
+                    "PROPFIND" => {
+                        assert_eq!(headers["depth"], "0");
+                        if created {
+                            StatusCode::MULTI_STATUS
+                        } else {
+                            StatusCode::NOT_FOUND
+                        }
+                    }
+                    "MKCOL" if path.ends_with("/deny/") => StatusCode::FORBIDDEN,
+                    "MKCOL" => StatusCode::CREATED,
+                    _ => StatusCode::BAD_REQUEST,
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = Url::parse(&format!(
+            "http://{}/dav/a%20b/child",
+            listener.local_addr()?
+        ))?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut session = Session {
+            client: Client::builder().no_proxy().build()?,
+            store: Store {
+                kind: "webdav".into(),
+                ..Default::default()
+            },
+            access: String::new(),
+            base,
+        };
+        session.ensure_dav_folder("").await?;
+        session.ensure_dav_folder("a b/child").await?;
+        session.ensure_dav_folder("a b/child").await?;
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "PROPFIND /dav/a%20b/child/",
+                "PROPFIND /dav/a%20b/",
+                "MKCOL /dav/a%20b/",
+                "MKCOL /dav/a%20b/child/",
+                "PROPFIND /dav/a%20b/child/"
+            ]
+        );
+        session.base = session.base.join("/dav/deny")?;
+        let err = session.ensure_dav_folder("deny").await.unwrap_err();
+        assert!(diagnostic(&err).unwrap().contains("MKCOL HTTP 403"));
+        server.abort();
+        Ok(())
     }
     #[tokio::test]
     async fn drive_uploads_validate_remote_metadata() -> Result<()> {

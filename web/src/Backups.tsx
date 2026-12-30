@@ -303,7 +303,7 @@ export function BackupEditor({
       {error && <p role="alert">{error}</p>}
       <small>
         仅本地备份无需云端账户。云端备份请在「通知与设置 →
-        备份存储」添加账户。请先在网盘创建目标目录。
+        备份存储」添加账户。WebDAV 会尝试逐级创建缺失的相对目录，其他网盘请先建好目标目录。
       </small>
       {status && p.targets.some(t => t.id === "local" ? p.encrypt_local : !t.plain_cloud) && (
         status.password_set ? <b role="status">已设置备份密码，可以保存任务。</b>
