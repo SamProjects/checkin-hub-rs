@@ -89,8 +89,8 @@ type UpdateInfo = {
 const updateStatusText: Record<OnlineUpdateStatus["status"], string> = {
   disabled: "在线升级未启用",
   idle: "等待发起升级",
-  pending: "升级已排队，升级任务通常在约 1 分钟内启动",
-  running: "正在升级，服务可能短暂断开",
+  pending: "升级请求已提交，等待内置升级器处理…",
+  running: "正在下载、校验或切换版本，服务可能短暂断开",
   success: "升级完成",
   failed: "升级失败，请查看系统日志",
   rollback: "升级失败，已回滚，请查看系统日志",
@@ -257,7 +257,9 @@ export default function App() {
         continue;
       }
       setUpdateMessage("");
-      if (status.status === "success") {
+      if (status.status === "pending" && deadline - Date.now() < 9 * 60 * 1000) {
+        setUpdateMessage("升级请求仍未处理，请检查面板服务日志和安装目录权限。");
+      } else if (status.status === "success") {
         if (!target) return;
         if (status.current?.replace(/^v/i, "") === target.replace(/^v/i, "")) {
           sessionStorage.removeItem(updateTargetKey);
@@ -1059,10 +1061,10 @@ export default function App() {
                     <a className="btn" href="https://github.com/SamProjects/sichen/releases/latest"
                        target="_blank" rel="noopener noreferrer">官方发布页（手动升级）</a>
                   </div>
-                  {onlineUpdate && (
+                  {onlineUpdate && !updateMessage && (
                     <p role="status" className={onlineUpdate.status === "failed" || onlineUpdate.status === "rollback" ? "security-alert" : undefined}>
                       {updateStatusText[onlineUpdate.status]}
-                      {!onlineUpdate.enabled && <>。新部署请由管理员使用官方 Linux 发布包中的 <code>install.sh</code> 安装并注册服务。已有旧版升级助手的部署须按发布说明迁移至官方单程序布局，才能将升级请求绑定到所选版本。升级程序使用内置的发布公钥验证更新包。</>}
+                      {!onlineUpdate.enabled && <>。请使用官方 Linux 包，在本人拥有且可写的独立目录运行，或由管理员使用 <code>install.sh</code> 注册服务。只读安装请手动升级。</>}
                     </p>
                   )}
                   {updateMessage && <p role="status">{updateMessage}</p>}
@@ -1078,7 +1080,7 @@ export default function App() {
                           {updateInfo.review_reason && <> {updateInfo.review_reason}</>}
                         </p>
                       )}
-                      {updateInfo.notes && <pre className="log-pre" style={{ marginTop: 8, maxHeight: 160 }}>{updateInfo.notes}</pre>}
+                      {updateInfo.notes && <pre className="log-pre" style={{ marginTop: 8, maxHeight: 160 }}>{updateInfo.notes.replace(/<!-- checkin-hub:auto-safe -->/g, "").trim()}</pre>}
                     </div>
                   )}
                 </div>
