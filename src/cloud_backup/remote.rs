@@ -242,6 +242,53 @@ impl Session {
         }
         Ok(())
     }
+    // Some DAV servers report zero or omit the length on HEAD. Never accept
+    // ambiguous metadata without checking the actual object against the archive.
+    async fn verify_dav_body(&self, url: Url, r: &Record) -> Result<String> {
+        let stage = "HEAD 大小异常，回读校验 GET";
+        let mut res = self
+            .checked_send(
+                stage,
+                self.client.get(url).header("accept-encoding", "identity"),
+            )
+            .await?;
+        check_status(stage, &res)?;
+        if res.status() != 200 {
+            return Err(Diagnostic(format!(
+                "{stage} HTTP {}，未返回完整文件",
+                res.status().as_u16()
+            ))
+            .into());
+        }
+        let mut hash = Sha256::new();
+        let mut size = 0u64;
+        while let Some(chunk) = res
+            .chunk()
+            .await
+            .map_err(|_| Diagnostic(format!("{stage}：传输中断")))?
+        {
+            size += chunk.len() as u64;
+            if size > r.size {
+                return Err(Diagnostic(format!("{stage}：远端超过本地 {} 字节", r.size)).into());
+            }
+            hash.update(&chunk);
+        }
+        if size != r.size {
+            return Err(
+                Diagnostic(format!("{stage}：本地 {} 字节，远端 {size} 字节", r.size)).into(),
+            );
+        }
+        if hex::encode(hash.finalize()) != r.sha {
+            return Err(Diagnostic(format!("{stage}：SHA-256 不一致")).into());
+        }
+        Ok(res
+            .headers()
+            .get("etag")
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or_default()
+            .to_owned())
+    }
+
     pub async fn upload(&self, r: &Record, path: &Path) -> Result<String> {
         self.ensure_dav_folder(&r.folder).await?;
         let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(
@@ -303,16 +350,19 @@ impl Session {
                     .await?;
                 check_status("上传 PUT", &result)?;
                 let stat = self
-                    .checked_send("上传后校验 HEAD", self.client.head(url))
+                    .checked_send("上传后校验 HEAD", self.client.head(url.clone()))
                     .await?;
                 check_status("上传后校验 HEAD", &stat)?;
                 let size = stat
                     .headers()
                     .get("content-length")
-                    .and_then(|h| h.to_str().ok()?.parse::<u64>().ok())
-                    .ok_or_else(|| {
-                        Diagnostic("上传后校验 HEAD：未返回有效 Content-Length".into())
-                    })?;
+                    .and_then(|h| h.to_str().ok()?.parse::<u64>().ok());
+                if self.store.kind == "webdav" && size != Some(r.size) {
+                    return self.verify_dav_body(url, r).await;
+                }
+                let size = size.ok_or_else(|| {
+                    Diagnostic("上传后校验 HEAD：未返回有效 Content-Length".into())
+                })?;
                 if size != r.size {
                     return Err(Diagnostic(format!(
                         "上传后校验 HEAD：本地 {} 字节，远端 {size} 字节",
@@ -603,7 +653,24 @@ mod tests {
             assert_eq!(headers["if-match"], "\"v1\"");
             "ok"
         });
-        let app = Router::new().route("/backup.age", route);
+        let mut app = Router::new().route("/backup.age", route);
+        for (name, data) in [
+            ("valid", "age payload"),
+            ("empty", ""),
+            ("short", "age"),
+            ("large", "age payload!"),
+            ("corrupt", "bad payload"),
+        ] {
+            app = app.route(
+                &format!("/{name}"),
+                put(|| async { "ok" })
+                    .head(|| async { [("content-length", "0")] })
+                    .get(move |headers: HeaderMap| async move {
+                        assert!(headers.contains_key("authorization"));
+                        ([("etag", "verified")], data)
+                    }),
+            );
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = Url::parse(&format!("http://{}/", listener.local_addr()?))?;
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -643,6 +710,22 @@ mod tests {
             session.remove(&record).await?;
             record.object = "\"changed\"".into();
             assert!(session.remove(&record).await.is_err());
+            record.name = "valid".into();
+            if kind != "webdav" {
+                assert!(session.upload(&record, &file).await.is_err());
+                continue;
+            }
+            assert_eq!(session.upload(&record, &file).await?, "verified");
+            for (name, detail) in [
+                ("empty", "远端 0 字节"),
+                ("short", "远端 3 字节"),
+                ("large", "远端超过"),
+                ("corrupt", "SHA-256 不一致"),
+            ] {
+                record.name = name.into();
+                let err = session.upload(&record, &file).await.unwrap_err();
+                assert!(diagnostic(&err).unwrap().contains(detail), "{err}");
+            }
         }
         server.abort();
         Ok(())
