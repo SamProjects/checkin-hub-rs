@@ -1,6 +1,6 @@
 [package]
 name = "sichen"
-version = "0.3.21"
+version = "0.3.22"
 edition = "2021"
 default-run = "sichen"
 description = "SiChen Panel (司辰面板) — Lightweight Rust task automation with QuickJS, exec plugins, SQLite, and modern Web UI"
