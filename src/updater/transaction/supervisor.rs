@@ -37,7 +37,7 @@ pub fn personal_dir() -> Option<PathBuf> {
         |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.uid() == uid && m.mode() & 0o6022 == 0);
     if uid == 0
         || unsafe { libc::getegid() } == 0
-        || exe.file_name()? != "checkin-hub-rs"
+        || !matches!(exe.file_name()?.to_str()?, "sichen" | "checkin-hub-rs")
         || !valid(&exe)
         || !valid(dir)
         || fs::metadata(dir).ok()?.mode() & 0o300 != 0o300
@@ -55,6 +55,7 @@ pub fn personal(host: &str, port: Option<u16>, config: &Path) -> Result<Option<u
     let Some(work) = personal_dir() else {
         return Ok(None);
     };
+    let program = std::env::current_exe()?;
     let bin = work.parent().unwrap().to_owned();
     let owner = unsafe { (libc::geteuid(), libc::getegid()) };
     let setup = || -> Result<File> {
@@ -69,7 +70,7 @@ pub fn personal(host: &str, port: Option<u16>, config: &Path) -> Result<Option<u
         let guard = exclusive(&work.join("supervisor"))?.context("supervisor busy")?;
         let test = work.join("link-test");
         remove_if_present(&test)?;
-        fs::hard_link(bin.join("checkin-hub-rs"), &test)?;
+        fs::hard_link(&program, &test)?;
         fs::remove_file(test)?;
         Ok(guard)
     };
@@ -81,6 +82,7 @@ pub fn personal(host: &str, port: Option<u16>, config: &Path) -> Result<Option<u
         }
     };
     let install = Installation {
+        program,
         bin,
         request: work.join("request"),
         work,
@@ -93,7 +95,7 @@ pub fn personal(host: &str, port: Option<u16>, config: &Path) -> Result<Option<u
         }
     }
     let launch = || {
-        let mut cmd = Command::new(install.bin.join("checkin-hub-rs"));
+        let mut cmd = Command::new(&install.program);
         cmd.args(std::env::args_os().skip(1));
         Ok(cmd)
     };

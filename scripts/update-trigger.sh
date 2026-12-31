@@ -6,7 +6,8 @@ export PATH
 
 app=/opt/checkin-hub-rs
 bin=$app/bin
-program=$bin/checkin-hub-rs
+program=$bin/sichen
+if [ -L "$program" ] || [ ! -f "$program" ]; then program=$bin/checkin-hub-rs; fi
 work=$bin/.work
 backup=$work/backup
 transaction=$work/transaction

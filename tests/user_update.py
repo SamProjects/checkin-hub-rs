@@ -15,7 +15,7 @@ import time
 def check(binary, writable):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        exe = root / "bin" / "checkin-hub-rs"
+        exe = root / "bin" / "sichen"
         exe.parent.mkdir(mode=0o700)
         shutil.copyfile(binary, exe)
         exe.chmod(0o755)

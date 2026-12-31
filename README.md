@@ -4,7 +4,7 @@
 
 司辰面板是用 Rust 编写的轻量自托管自动化面板，支持定时运行脚本、签到、备份和通知，适用于 OpenWrt 路由器、NAS 和 Linux 服务器。
 
-原项目名为 checkin-hub-rs。已有部署请保留原服务名、安装目录、启动命令和插件订阅地址。Linux 新安装可使用同目录下的 `sichen` 命令，原命令 `checkin-hub-rs` 继续可用。
+原项目名为 checkin-hub-rs。已有部署请保留原服务名、安装目录、启动命令和插件订阅地址。新发布包为 `sichen-<架构>.tar.gz` 或 `sichen-<架构>.zip`，可执行文件为 `sichen` 或 `sichen.exe`。v0.3.21 额外提供旧名 Linux 包供旧版在线升级。旧版用户请先升级到 v0.3.21，确认升级成功后重启面板服务一次，让监督进程加载新版下载逻辑，再升级后续版本。
 
 ## 定时备份
 
@@ -18,12 +18,12 @@ OpenWrt 和使用 systemd 的 Linux 可从官方发布页下载对应架构的�
 ./install.sh
 ```
 
-安装器将程序放在 `/opt/checkin-hub-rs/bin/checkin-hub-rs` 并注册本机服务。面板以非 root 服务 UID/GID 运行，可写配置指定的数据和插件目录。同一程序的监督进程每两秒检查本地升级请求，不依赖 cron 或 systemd 定时器，空闲时不联网。发现待处理请求时，下载阶段以服务身份运行，验签和替换程序由具备本机管理员权限的更新流程完成。
+安装器将程序放在 `/opt/checkin-hub-rs/bin/sichen` 并注册本机服务。面板以非 root 服务 UID/GID 运行，可写配置指定的数据和插件目录。同一程序的监督进程每两秒检查本地升级请求，不依赖 cron 或 systemd 定时器，空闲时不联网。发现待处理请求时，下载阶段以服务身份运行，验签和替换程序由具备本机管理员权限的更新流程完成。
 
 新安装默认监听 `0.0.0.0:5701`，避开青龙常用的 5700 端口。需要仅本机访问时使用 `./install.sh --host 127.0.0.1`。没有 root 权限或只需手动运行时，使用 `./install.sh --manual` 初始化配置，再以普通用户执行：
 
 ```sh
-./checkin-hub-rs -c config.toml daemon --host 127.0.0.1
+./sichen -c config.toml daemon --host 127.0.0.1
 ```
 
 普通用户直接启动官方 Linux 包时，程序和所在目录须归当前用户所有，不允许组或其他用户写入。目录须可写且支持硬链接，升级状态放在同目录的 `.sichen-update/`。监听 `127.0.0.1` 或 `0.0.0.0` 时支持回环健康检查。此模式没有权限隔离，建议使用独立低权限账户。只读目录仍可运行，请由部署者手动更新。
@@ -65,7 +65,7 @@ usign -G -s release.sec -p release.pub
 
 将 `release.sec` 全文存入 Actions Secret `CHECKIN_RELEASE_SIGNING_KEY`，将 `release.pub` 两行全文存入 Actions Secret `CHECKIN_RELEASE_PUBLIC_KEY`。未设置同名公钥 Secret 时使用 Actions 仓库变量 `CHECKIN_RELEASE_PUBLIC_KEY`。Linux 标签发布在上传前检查主程序是否嵌入公钥。签名作业核对本次构建产物摘要，签名后使用同一公钥验签。缺少私钥或验签失败时停止上传签名。
 
-本地编译可运行 `cargo build --release`，Linux 产物为 `target/release/checkin-hub-rs`。自行发布时须在构建环境设置同一份公钥并用对应私钥签署发布包，方可使用面板升级。
+本地编译可运行 `cargo build --release`，Linux 产物为 `target/release/sichen`。自行发布时须在构建环境设置同一份公钥并用对应私钥签署发布包，方可使用面板升级。
 
 ## 0.3.1 插件网络权限
 
@@ -104,7 +104,7 @@ plugin_env = { "checkin-hub-rs-plugins/quark/quark_checkin" = ["QUARK_COOKIE"] }
 
 ```sh
 # 在服务目录运行，示例数字须替换为本机专用账户对应的非零 UID 和 GID
-./checkin-hub-rs --run-as 10001:10001 -c config.toml daemon --host 127.0.0.1 --port 5700
+./sichen --run-as 10001:10001 -c config.toml daemon --host 127.0.0.1 --port 5700
 ```
 
 - 升级已有 root 部署前先停服并备份。将程序放在专用账户可遍历的目录中，确保它能读配置和执行程序，但不能修改程序、启动脚本或配置。由管理员提前创建数据和插件目录，赋予专用账户读写权限，包括已有数据库、WAL 和缓存文件。程序不会递归修改文件所有者。
@@ -162,25 +162,25 @@ docker run -d \
 
 ```bash
 # 生成示例配置
-./checkin-hub-rs init
+./sichen init
 
 # 查看已安装的 JS 插件
-./checkin-hub-rs plugin list
+./sichen plugin list
 
 # 手动跑一次指定任务（--no-notify 调试时不发推送）
-./checkin-hub-rs run <任务名> --no-notify
+./sichen run <任务名> --no-notify
 
 # 查看任务列表和下次执行时间
-./checkin-hub-rs list
+./sichen list
 
 # 常驻运行（带 Web UI，端口读取配置）
-./checkin-hub-rs -c config.toml daemon
+./sichen -c config.toml daemon
 ```
 
 从远程安装单个插件：
 
 ```bash
-./checkin-hub-rs plugin add https://raw.githubusercontent.com/<user>/<repo>/main/plugins/foo.js
+./sichen plugin add https://raw.githubusercontent.com/<user>/<repo>/main/plugins/foo.js
 ```
 
 ## 写一个 JS 插件
@@ -259,4 +259,4 @@ Copyright (c) 2026 SamProjects
 - 手动与定时任务共享 2 个执行槽位，最多保留 128 个不同任务的执行或等待状态。已有执行时跳过同任务的再次触发。每个服务最多同时处理 20 个 HTTP 连接，额外请求在系统连接队列等待。错过的时间点不逐个重放。
 - QuickJS 每个运行时的堆上限为 4 MiB、栈上限为 256 KiB，HTTP 解压响应最多 1 MiB。外部命令标准输出和标准错误各限 64 KiB。请根据设备能力控制数据量和外部命令的资源使用。
 - 在 `[global]` 设置 `max_log_entries = 2000` 可按小时分别保留最近 2000 条执行与登录日志。设为 0 或省略时不自动删除。
-- Linux 本地压测可执行 `python3 tests/load.py target/release/checkin-hub-rs 128`。脚本在临时目录中创建账号和示例任务，验证运行成功数，并检查服务进程的 VmHWM 是否低于 10240 KiB。结果取决于构建目标与负载，不包括子进程、内核连接队列或外部站点。
+- Linux 本地压测可执行 `python3 tests/load.py target/release/sichen 128`。脚本在临时目录中创建账号和示例任务，验证运行成功数，并检查服务进程的 VmHWM 是否低于 10240 KiB。结果取决于构建目标与负载，不包括子进程、内核连接队列或外部站点。

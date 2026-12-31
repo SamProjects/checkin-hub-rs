@@ -8,11 +8,12 @@ use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use transaction::{INSTALL_ROOT, PROGRAM};
+use transaction::INSTALL_ROOT;
+pub use transaction::managed_program;
 
 pub fn run(args: &[String]) -> Result<u8> {
     let [command, ids, rest @ ..] = args else {
-        bail!("usage: checkin-hub-rs maintenance COMMAND UID:GID [ARGUMENTS]");
+        bail!("usage: sichen maintenance COMMAND UID:GID [ARGUMENTS]");
     };
 
     match (command.as_str(), rest) {
@@ -24,7 +25,7 @@ pub fn run(args: &[String]) -> Result<u8> {
                 }
             }
             privilege::apply(Some(ids))?;
-            return Err(Command::new(PROGRAM)
+            return Err(Command::new(managed_program())
                 .current_dir(INSTALL_ROOT)
                 .args(["-c", "config.toml", "daemon", "--host", host])
                 .exec()
@@ -88,7 +89,7 @@ fn service_command(ids: &str) -> Result<Command> {
         );
         return Ok(Command::new("/proc/self/exe"));
     }
-    let mut command = Command::new(PROGRAM);
+    let mut command = Command::new(managed_program());
     command.env_clear().current_dir(INSTALL_ROOT);
     // SAFETY: use only direct credential syscalls in the child between fork and exec.
     unsafe {

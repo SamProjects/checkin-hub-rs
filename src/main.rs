@@ -33,7 +33,7 @@ use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
 #[command(
-    name = "checkin-hub-rs",
+    name = "sichen",
     version,
     arg_required_else_help = true,
     about = "SiChen Panel (司辰面板) — Lightweight Rust task automation with QuickJS, exec plugins, SQLite, and Web UI"
@@ -384,14 +384,14 @@ mod update_key_tests {
 
     #[test]
     fn print_update_key_is_a_standalone_flag() {
-        let cli = Cli::try_parse_from(["checkin-hub-rs", "--print-update-key"]).unwrap();
+        let cli = Cli::try_parse_from(["sichen", "--print-update-key"]).unwrap();
         assert!(cli.print_update_key && cli.command.is_none());
-        assert!(Cli::try_parse_from(["checkin-hub-rs", "--print-update-key", "key"]).is_err());
+        assert!(Cli::try_parse_from(["sichen", "--print-update-key", "key"]).is_err());
         assert!(
-            Cli::try_parse_from(["checkin-hub-rs", "--print-update-key", "--config", "key"])
+            Cli::try_parse_from(["sichen", "--print-update-key", "--config", "key"])
                 .is_err()
         );
-        assert!(Cli::try_parse_from(["checkin-hub-rs"]).is_err());
+        assert!(Cli::try_parse_from(["sichen"]).is_err());
     }
 
     #[test]

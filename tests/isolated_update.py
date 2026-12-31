@@ -3,7 +3,7 @@
 From the repository root, after building the Linux binary:
 
 docker run --rm --network none -v "$PWD:/fixtures:ro" python:3.12-slim \
-    python /fixtures/tests/isolated_update.py /fixtures/target/debug/checkin-hub-rs
+    python /fixtures/tests/isolated_update.py /fixtures/target/debug/sichen
 """
 
 import fcntl

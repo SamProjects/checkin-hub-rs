@@ -1,4 +1,4 @@
-"""Offline retries integration test: python3 tests/retries.py target/debug/checkin-hub-rs."""
+"""Offline retries integration test: python3 tests/retries.py target/debug/sichen."""
 
 import secrets
 import sys

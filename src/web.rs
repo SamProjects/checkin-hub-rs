@@ -1211,7 +1211,7 @@ async fn discover_sub_plugins(
         return Json(json!({ "is_multi_plugin": false, "plugins": [] })).into_response();
     };
     let client = reqwest::Client::builder()
-        .user_agent("checkin-hub-rs")
+        .user_agent("sichen")
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .unwrap();
@@ -1838,7 +1838,7 @@ async fn sync_subscription(
     let fetch_result = async {
         if let Some((owner, repo)) = parse_github_repo(&sub.url) {
             let client = reqwest::Client::builder()
-                .user_agent("checkin-hub-rs")
+                .user_agent("sichen")
                 .timeout(std::time::Duration::from_secs(30))
                 .build()?;
             let api = plugin_api(&owner, &repo);
@@ -2402,7 +2402,7 @@ fn installed_update_status() -> UpdateStatus {
         let exe = std::env::current_exe().ok()?;
         let root = Path::new("/opt/checkin-hub-rs");
         let bin_dir = root.join("bin");
-        let panel_bin = bin_dir.join("checkin-hub-rs");
+        let panel_bin = crate::updater::managed_program();
         if uid == 0 || gid == 0 || exe != panel_bin {
             return None;
         }
@@ -2715,7 +2715,7 @@ fn release_is_eligible(
 }
 
 fn signed_release_assets(target: &str, assets: &serde_json::Value) -> bool {
-    let asset_name = format!("checkin-hub-rs-{target}.tar.gz");
+    let asset_name = format!("sichen-{target}.tar.gz");
     let signature_name = format!("{asset_name}.sig");
     let has_https_download = |asset: &serde_json::Value| {
         asset["browser_download_url"].as_str().is_some_and(|url| {
@@ -2766,7 +2766,7 @@ async fn latest_release() -> anyhow::Result<ReleaseCheck> {
     let current = env!("CARGO_PKG_VERSION");
     let target = current_target_triple();
     let client = reqwest::Client::builder()
-        .user_agent("checkin-hub-rs")
+        .user_agent("sichen")
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -3315,11 +3315,11 @@ mod tests {
         assert!(!release_is_newer("0.3.9", "v0.3.10-rc.1"));
         let target = "aarch64-unknown-linux-musl";
         let assets = json!([{
-            "name": format!("checkin-hub-rs-{target}.tar.gz"),
+            "name": format!("sichen-{target}.tar.gz"),
             "digest": format!("sha256:{}", "a".repeat(64)),
             "browser_download_url": "https://github.com/example/releases/download/v0.3.10/sample.tar.gz",
         }, {
-            "name": format!("checkin-hub-rs-{target}.tar.gz.sig"),
+            "name": format!("sichen-{target}.tar.gz.sig"),
             "browser_download_url": "https://github.com/example/releases/download/v0.3.10/sample.tar.gz.sig",
         }]);
         assert!(release_is_eligible("0.3.9", "v0.3.10", target, &assets));
@@ -3334,7 +3334,7 @@ mod tests {
         let unsigned = json!([assets[0]]);
         assert!(!release_is_eligible("0.3.9", "v0.3.10", target, &unsigned));
         let mut wrong_signature = assets.clone();
-        wrong_signature[1]["name"] = json!("checkin-hub-rs-x86_64-unknown-linux-musl.tar.gz.sig");
+        wrong_signature[1]["name"] = json!("sichen-x86_64-unknown-linux-musl.tar.gz.sig");
         assert!(!release_is_eligible("0.3.9", "v0.3.10", target, &wrong_signature));
 
         let mut bad = assets;

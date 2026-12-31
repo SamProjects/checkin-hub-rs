@@ -74,7 +74,7 @@ def benchmark(binary, count):
 
 
 if __name__ == "__main__":
-    peak = benchmark(sys.argv[1] if len(sys.argv) > 1 else "target/release/checkin-hub-rs",
+    peak = benchmark(sys.argv[1] if len(sys.argv) > 1 else "target/release/sichen",
                      int(sys.argv[2]) if len(sys.argv) > 2 else 64)
     if peak >= 10240:
         sys.exit("Peak RSS exceeds target")

@@ -21,7 +21,7 @@ FROM debian:bookworm-slim
 RUN apt-get update -qq && apt-get install -y -qq ca-certificates tzdata && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
-COPY --chmod=0755 --from=rust-builder /app/target/release/checkin-hub-rs /usr/local/bin/checkin-hub-rs
+COPY --chmod=0755 --from=rust-builder /app/target/release/sichen /usr/local/bin/sichen
 COPY --chmod=0644 LICENSE /app/LICENSE
 COPY --chmod=0644 config.example.toml /app/config.example.toml
 COPY --chown=10001:10001 plugins /app/plugins
@@ -32,4 +32,4 @@ ENV TZ=Asia/Shanghai
 EXPOSE 5700
 VOLUME ["/app/data", "/app/plugins"]
 USER 10001:10001
-ENTRYPOINT ["/usr/local/bin/checkin-hub-rs", "-c", "/app/config.toml", "daemon", "--host", "0.0.0.0", "--port", "5700"]
+ENTRYPOINT ["/usr/local/bin/sichen", "-c", "/app/config.toml", "daemon", "--host", "0.0.0.0", "--port", "5700"]

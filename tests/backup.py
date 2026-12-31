@@ -1,4 +1,4 @@
-"""Offline end-to-end backup check: python3 tests/backup.py target/debug/checkin-hub-rs."""
+"""Offline end-to-end backup check: python3 tests/backup.py target/debug/sichen."""
 import hashlib
 import json
 from pathlib import Path

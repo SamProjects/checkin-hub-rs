@@ -107,7 +107,7 @@ fn client() -> Result<Client> {
         .no_proxy()
         .https_only(true)
         .no_gzip()
-        .user_agent("checkin-hub-rs-updater")
+        .user_agent("sichen-updater")
         .connect_timeout(Duration::from_secs(10))
         .redirect(redirect::Policy::custom(|attempt| {
             let url = attempt.url();
@@ -226,7 +226,7 @@ fn extract_program(archive: impl Read, mut program: impl io::Write) -> Result<()
         let mut entry = entry?;
         if !matches!(
             entry.path_bytes().as_ref(),
-            b"./checkin-hub-rs" | b"checkin-hub-rs"
+            b"./sichen" | b"sichen"
         ) {
             continue;
         }
@@ -261,7 +261,7 @@ fn asset_name() -> Result<String> {
         "arm" => "armv7-unknown-linux-musleabihf",
         _ => anyhow::bail!("Unsupported release architecture"),
     };
-    Ok(format!("checkin-hub-rs-{target}.tar.gz"))
+    Ok(format!("sichen-{target}.tar.gz"))
 }
 
 fn newer_patch(current: [u64; 3], next: &str) -> Result<bool> {
@@ -354,7 +354,7 @@ pub async fn fetch(
     };
 
     let name = asset_name()?;
-    let manifest = format!("checkin-hub-rs v{next} {name} {digest}\n");
+    let manifest = format!("sichen v{next} {name} {digest}\n");
     verify_manifest(&public_key()?, &signature, manifest.as_bytes())?;
 
     ensure!(
@@ -420,7 +420,7 @@ pub async fn stream(current: &str, approved: &str) -> Result<()> {
         MAX_SIGNATURE,
     )
     .await?;
-    let manifest = format!("checkin-hub-rs v{next} {name} {digest}\n");
+    let manifest = format!("sichen v{next} {name} {digest}\n");
     verify_manifest(
         &public_key()?,
         std::str::from_utf8(&signature)?,
@@ -521,14 +521,14 @@ mod tests {
     fn extracts_only_the_unique_root_program() {
         let mut output = Vec::new();
         let input = archive(&[
-            ("folder/checkin-hub-rs", b"nested"),
-            ("./checkin-hub-rs", b"binary"),
+            ("folder/sichen", b"nested"),
+            ("./sichen", b"binary"),
         ]);
         extract_program(input.as_slice(), &mut output).unwrap();
         assert_eq!(output, b"binary");
-        let input = archive(&[("checkin-hub-rs", b"one"), ("./checkin-hub-rs", b"two")]);
+        let input = archive(&[("sichen", b"one"), ("./sichen", b"two")]);
         assert!(extract_program(input.as_slice(), io::sink()).is_err());
-        let input = archive(&[("folder/checkin-hub-rs", b"nested")]);
+        let input = archive(&[("folder/sichen", b"nested")]);
         assert!(extract_program(input.as_slice(), io::sink()).is_err());
     }
 }

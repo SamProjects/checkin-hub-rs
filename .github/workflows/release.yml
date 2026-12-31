@@ -72,7 +72,7 @@ jobs:
             exit 1
           fi
           export CHECKIN_RELEASE_PUBLIC_KEY
-          cross build --release --bin checkin-hub-rs --target ${{ matrix.target }}
+          cross build --release --bin sichen --target ${{ matrix.target }}
 
       - name: Build release binary (Windows)
         if: matrix.os == 'windows'
@@ -88,12 +88,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/checkin-hub-rs dist/
-          ln -s checkin-hub-rs dist/sichen
+          cp target/${{ matrix.target }}/release/sichen dist/
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             key_line="$(printf '%s\n' "$CHECKIN_RELEASE_PUBLIC_KEY" | sed -n '2{s/\r$//;p;}')"
             if [[ ! "$key_line" =~ ^[A-Za-z0-9+/]{56}$ ]] ||
-                ! grep -aFq -- "$key_line" dist/checkin-hub-rs; then
+                ! grep -aFq -- "$key_line" dist/sichen; then
               echo "::error::The Linux release binary must contain the configured usign public key."
               exit 1
             fi
@@ -109,25 +108,31 @@ jobs:
             cp config.example.toml config.toml
             echo "已初始化 config.toml"
           fi
-          exec ./checkin-hub-rs -c config.toml daemon
+          exec ./sichen -c config.toml daemon
           EOF
           cp scripts/{install,register-services,update-trigger}.sh dist/
           mkdir -p dist/docs
           cp docs/systemd-update.md dist/docs/
-          chmod +x dist/*.sh dist/checkin-hub-rs
-          tar --owner=0 --group=0 --numeric-owner -czf checkin-hub-rs-${{ matrix.target }}.tar.gz -C dist .
+          chmod +x dist/*.sh dist/sichen
+          tar --owner=0 --group=0 --numeric-owner -czf sichen-${{ matrix.target }}.tar.gz -C dist .
+
+          # One transition release for clients whose updater requires the old name.
+          if [[ "$GITHUB_REF" == refs/tags/v0.3.21 ]]; then
+            ln -s sichen dist/checkin-hub-rs
+            tar --owner=0 --group=0 --numeric-owner --dereference -czf checkin-hub-rs-${{ matrix.target }}.tar.gz -C dist ./checkin-hub-rs
+          fi
 
       - name: Package Windows zip
         if: matrix.os == 'windows'
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/checkin-hub-rs.exe dist/
+          cp target/${{ matrix.target }}/release/sichen.exe dist/
           cp config.example.toml README.md LICENSE dist/
           cp -r plugins dist/
           mkdir -p dist/docs
           cp docs/cloud-backup.md dist/docs/
-          printf '@echo off\r\nchcp 65001 >nul\r\nif not exist config.toml (\r\n  copy config.example.toml config.toml >nul\r\n  echo 已初始化 config.toml\r\n)\r\necho Starting checkin-hub-rs ...\r\ncheckin-hub-rs.exe -c config.toml daemon\r\npause\r\n' > dist/start.bat
-          (cd dist && zip -rq ../checkin-hub-rs-${{ matrix.target }}.zip .)
+          printf '@echo off\r\nchcp 65001 >nul\r\nif not exist config.toml (\r\n  copy config.example.toml config.toml >nul\r\n  echo 已初始化 config.toml\r\n)\r\necho Starting sichen ...\r\nsichen.exe -c config.toml daemon\r\npause\r\n' > dist/start.bat
+          (cd dist && zip -rq ../sichen-${{ matrix.target }}.zip .)
 
       - name: Record Linux package digest
         id: linux_digest
@@ -136,7 +141,11 @@ jobs:
           BUILD_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          checksum="$(sha256sum -- "checkin-hub-rs-$BUILD_TARGET.tar.gz")"
+          checksum="$(sha256sum -- "sichen-$BUILD_TARGET.tar.gz")"
+          if [[ "$GITHUB_REF" == refs/tags/v0.3.21 ]]; then
+            legacy="$(sha256sum -- "checkin-hub-rs-$BUILD_TARGET.tar.gz")"
+            checksum="${checksum%% *}:${legacy%% *}"
+          fi
           printf 'sha256_%s=%s\n' "${BUILD_TARGET%%-*}" "${checksum%% *}" >> "$GITHUB_OUTPUT"
 
       - name: Upload Release Asset
@@ -144,8 +153,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            checkin-hub-rs-${{ matrix.target }}.tar.gz
-            checkin-hub-rs-${{ matrix.target }}.zip
+            *-${{ matrix.target }}.tar.gz
+            sichen-${{ matrix.target }}.zip
 
   sign-linux:
     name: Sign Linux release packages
@@ -178,10 +187,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "$RELEASE_TAG" --dir "$SIGN_DIR" \
-            --pattern checkin-hub-rs-x86_64-unknown-linux-musl.tar.gz \
-            --pattern checkin-hub-rs-aarch64-unknown-linux-musl.tar.gz \
-            --pattern checkin-hub-rs-armv7-unknown-linux-musleabihf.tar.gz
+          gh release download "$RELEASE_TAG" --dir "$SIGN_DIR" --pattern 'sichen-*.tar.gz'
+          if [[ "$RELEASE_TAG" == v0.3.21 ]]; then
+            gh release download "$RELEASE_TAG" --dir "$SIGN_DIR" --pattern 'checkin-hub-rs-*.tar.gz'
+          fi
 
       - name: Sign Linux release packages
         id: sign
@@ -216,23 +225,23 @@ jobs:
             [armv7]="$BUILD_SHA256_ARMV7"
           )
           targets=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf)
+          prefixes=(sichen)
+          if [[ "$RELEASE_TAG" == v0.3.21 ]]; then prefixes+=(checkin-hub-rs); fi
           for target in "${targets[@]}"; do
-            asset="checkin-hub-rs-$target.tar.gz"
-            checksum="$(sha256sum -- "$asset")"
-            digesthex="${checksum%% *}"
-            expected="${build_digests[${target%%-*}]}"
-            if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$digesthex" != "$expected" ]]; then
-              echo "::error::$asset does not match the digest from this workflow's build."
-              exit 1
-            fi
-          done
-
-          for target in "${targets[@]}"; do
-            asset="checkin-hub-rs-$target.tar.gz"
-            digesthex="${build_digests[${target%%-*}]}"
-            printf '%s\n' "checkin-hub-rs $RELEASE_TAG $asset $digesthex" > message
-            ./usign -S -s "$key" -m message -x "$asset.sig"
-            ./usign -V -p release.pub -m message -x "$asset.sig"
+            IFS=: read -r primary legacy <<< "${build_digests[${target%%-*}]}"
+            for prefix in "${prefixes[@]}"; do
+              asset="$prefix-$target.tar.gz"
+              expected="$primary"
+              if [[ "$prefix" == checkin-hub-rs ]]; then expected="$legacy"; fi
+              checksum="$(sha256sum -- "$asset")"
+              if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "${checksum%% *}" != "$expected" ]]; then
+                echo "::error::$asset does not match the digest from this workflow's build."
+                exit 1
+              fi
+              printf '%s\n' "$prefix $RELEASE_TAG $asset $expected" > message
+              ./usign -S -s "$key" -m message -x "$asset.sig"
+              ./usign -V -p release.pub -m message -x "$asset.sig"
+            done
           done
           echo 'signed=true' >> "$GITHUB_OUTPUT"
 
@@ -242,10 +251,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "$SIGN_DIR"
-          gh release upload "$RELEASE_TAG" \
-            checkin-hub-rs-x86_64-unknown-linux-musl.tar.gz.sig \
-            checkin-hub-rs-aarch64-unknown-linux-musl.tar.gz.sig \
-            checkin-hub-rs-armv7-unknown-linux-musleabihf.tar.gz.sig
+          gh release upload "$RELEASE_TAG" ./*.tar.gz.sig
 
   docker:
     name: Build & Push Docker Image

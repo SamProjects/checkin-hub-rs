@@ -10,7 +10,20 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const INSTALL_ROOT: &str = "/opt/checkin-hub-rs";
-pub const PROGRAM: &str = "/opt/checkin-hub-rs/bin/checkin-hub-rs";
+// Older installs have a sichen symlink pointing at the legacy executable.
+// Always replace the regular file so existing service definitions keep working.
+fn program_in(bin: &Path) -> PathBuf {
+    let program = bin.join("sichen");
+    if fs::symlink_metadata(&program).is_ok_and(|meta| meta.is_file()) {
+        program
+    } else {
+        bin.join("checkin-hub-rs")
+    }
+}
+
+pub fn managed_program() -> PathBuf {
+    program_in(&Path::new(INSTALL_ROOT).join("bin"))
+}
 const RESTART: u8 = 42;
 const RESTART_ROLLBACK: u8 = 43;
 
@@ -21,6 +34,7 @@ enum Journal {
 }
 
 struct Installation {
+    program: PathBuf,
     bin: PathBuf,
     work: PathBuf,
     request: PathBuf,
@@ -152,10 +166,12 @@ impl Installation {
         directory(&shared, root_owner, 0o755)?;
         let inbox = shared.join("inbox");
         directory(&inbox, service_owner, 0o700)?;
-        regular(&bin.join("checkin-hub-rs"), root_owner, 0o755)?;
+        let program = program_in(&bin);
+        regular(&program, root_owner, 0o755)?;
         regular(&bin.join("status"), root_owner, 0o644)?;
         regular(&bin.join("version"), root_owner, 0o644)?;
         Ok(Self {
+            program,
             bin,
             work,
             request: inbox.join("request"),
@@ -251,7 +267,7 @@ impl Installation {
             let restore = self.work.join("restore");
             remove_if_present(&restore)?;
             fs::hard_link(self.work.join("backup"), &restore)?;
-            fs::rename(restore, self.bin.join("checkin-hub-rs"))?;
+            fs::rename(restore, &self.program)?;
             sync_dir(&self.bin)?;
             self.save_version(current)?;
         }
@@ -309,13 +325,13 @@ impl Installation {
         download::fetch(current, &approved, &program, &self.service_ids).await?;
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
         File::open(&program)?.sync_all()?;
-        fs::hard_link(self.bin.join("checkin-hub-rs"), self.work.join("backup"))?;
+        fs::hard_link(&self.program, self.work.join("backup"))?;
         sync_dir(&self.work)?;
         self.save_journal(&Journal::Switching {
             current: current.to_owned(),
             next: approved,
         })?;
-        fs::rename(program, self.bin.join("checkin-hub-rs"))?;
+        fs::rename(program, &self.program)?;
         sync_dir(&self.bin)?;
         Ok(RESTART)
     }
@@ -462,6 +478,7 @@ mod tests {
         let work = bin.join(".work");
         fs::create_dir_all(&work)?;
         let install = Installation {
+            program: bin.join("sichen"),
             bin: bin.clone(),
             work,
             request: bin.join("request"),
@@ -469,7 +486,7 @@ mod tests {
         };
         let result = (|| -> Result<()> {
             fs::write(install.work.join("backup"), b"old executable")?;
-            fs::write(bin.join("checkin-hub-rs"), b"new executable")?;
+            fs::write(bin.join("sichen"), b"new executable")?;
             install.save_version("1.2.4")?;
             install.save_journal(&Journal::Switching {
                 current: "1.2.3".to_owned(),
@@ -478,7 +495,7 @@ mod tests {
 
             let pending = install.journal()?.unwrap();
             assert_eq!(install.rollback(&pending)?, RESTART_ROLLBACK);
-            assert_eq!(fs::read(bin.join("checkin-hub-rs"))?, b"old executable");
+            assert_eq!(fs::read(bin.join("sichen"))?, b"old executable");
             assert_eq!(read_small(&bin.join("version"))?, "1.2.3\n");
             assert_eq!(read_small(&bin.join("status"))?, "rollback\n");
             assert!(install.journal()?.is_none());

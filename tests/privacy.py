@@ -1,4 +1,4 @@
-"""Offline privacy check: python3 tests/privacy.py target/release/checkin-hub-rs."""
+"""Offline privacy check: python3 tests/privacy.py target/release/sichen."""
 
 import http.client
 import json

@@ -6,7 +6,7 @@ export PATH
 
 register_services() (
     app=/opt/checkin-hub-rs
-    program=$app/bin/checkin-hub-rs
+    program=$app/bin/sichen
     trigger=$app/update-trigger.sh
     name=checkin-hub-rs
     systemctl=/usr/bin/systemctl
@@ -99,9 +99,11 @@ register_services() (
     if [ -n "$expected_version" ]; then
         managed=yes
     else
+        if [ -L "$program" ] || [ ! -f "$program" ]; then program=$app/bin/checkin-hub-rs; fi
         check_program
         program_version=$("$program" --version 8>&- 9>&-)
-        expected_version=${program_version#checkin-hub-rs }
+        expected_version=${program_version#sichen }
+        expected_version=${expected_version#checkin-hub-rs }
     fi
     printf '%s\n' "$expected_version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' ||
         die '主程序未报告有效的发行版本。'
@@ -223,7 +225,7 @@ SERVICE
 
         cat > "$backup/new-primary" <<SERVICE
 [Unit]
-Description=Checkin Hub
+Description=SiChen Panel
 After=network.target
 
 [Service]

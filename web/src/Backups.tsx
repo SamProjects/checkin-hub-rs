@@ -481,7 +481,7 @@ export function BackupSettings() {
           }}>
           {s?.password_set ? "更换备份密码" : "保存备份密码"}
         </button>
-        <p>恢复密码备份时运行 <code>./checkin-hub-rs backup-restore backup.tar.zst.enc restored</code>，按提示输入备份时使用的密码。</p>
+        <p>恢复密码备份时运行 <code>./sichen backup-restore backup.tar.zst.enc restored</code>，按提示输入备份时使用的密码。</p>
       </section>
       <section className="card">
         <h3 className="card-title">

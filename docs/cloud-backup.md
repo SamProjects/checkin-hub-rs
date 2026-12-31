@@ -45,11 +45,11 @@ WebDAV 上传后先通过 HEAD 核对大小。若响应缺少有效长度或长�
 
 ```sh
 # 密码备份，按提示输入密码，终端不回显
-./checkin-hub-rs backup-restore backup.tar.zst.enc restored
+./sichen backup-restore backup.tar.zst.enc restored
 # 旧版公钥备份
-./checkin-hub-rs backup-restore old.tar.gz.age restored-old --key recovery.key
+./sichen backup-restore old.tar.gz.age restored-old --key recovery.key
 # 未加密备份
-./checkin-hub-rs backup-restore backup.tar.gz restored-plain
+./sichen backup-restore backup.tar.gz restored-plain
 ```
 
 可追加 `--sha256 历史记录中的摘要` 校验归档。非交互环境从标准输入读取一行密码，请勿把密码写进命令或脚本。恢复命令仅支持内置定时任务生成的归档。目标目录必须不存在。命令会检查文件格式、数据库完整性及配套密钥，将已选模块解到新的私有目录，避免覆盖运行中的系统。展开上限 16 GiB。旧版公钥备份如果只需要解密压缩包，可用 `backup-decrypt recovery.key backup.tar.gz.age backup.tar.gz`。

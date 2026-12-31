@@ -39,14 +39,14 @@ fi
 if [ "$manual" = 1 ]; then
     [ "$(id -u)" != 0 ] || die '请切换到普通用户后运行手动模式。'
     [ -z "$service_ids" ] || die '手动模式使用当前用户。'
-    [ -f "$source_dir/checkin-hub-rs" ] && [ ! -L "$source_dir/checkin-hub-rs" ] ||
+    [ -f "$source_dir/sichen" ] && [ ! -L "$source_dir/sichen" ] ||
         die '请从发布包目录运行脚本。'
     cd "$source_dir"
     if absent config.toml; then
         cp config.example.toml config.toml
     fi
     [ -f config.toml ] && [ ! -L config.toml ] || die '配置必须是普通文件。'
-    printf '%s\n' '手动模式。请在当前发布包目录运行 ./checkin-hub-rs -c config.toml daemon --host 127.0.0.1。端口由 config.toml 的 [global] port 设置。'
+    printf '%s\n' '手动模式。请在当前发布包目录运行 ./sichen -c config.toml daemon --host 127.0.0.1。端口由 config.toml 的 [global] port 设置。'
     exit 0
 fi
 
@@ -124,10 +124,10 @@ while [ "$dir" != / ]; do
     dir=${dir%/*}
     dir=${dir:-/}
 done
-for file in checkin-hub-rs register-services.sh update-trigger.sh config.example.toml; do
+for file in sichen register-services.sh update-trigger.sh config.example.toml; do
     trusted_file "$source_dir/$file"
 done
-for file in checkin-hub-rs register-services.sh; do
+for file in sichen register-services.sh; do
     [ -x "$source_dir/$file" ] || die "文件不可执行：$file"
 done
 
@@ -261,7 +261,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-"$source_dir/checkin-hub-rs" --print-update-key 8>&- 9>&- > "$stage/new/release.pub"
+"$source_dir/sichen" --print-update-key 8>&- 9>&- > "$stage/new/release.pub"
 [ -s "$stage/new/release.pub" ] || die '发布公钥为空。'
 if ! absent "$upgrade/release.pub"; then
     trusted_file "$upgrade/release.pub"
@@ -270,9 +270,9 @@ if ! absent "$upgrade/release.pub"; then
 else
     chmod 0644 "$stage/new/release.pub"
 fi
-version=$("$source_dir/checkin-hub-rs" --version 8>&- 9>&-)
+version=$("$source_dir/sichen" --version 8>&- 9>&-)
 case "$version" in
-    'checkin-hub-rs '*) version=${version#checkin-hub-rs } ;;
+    'sichen '*) version=${version#sichen } ;;
     *) die '无法读取发布版本。' ;;
 esac
 printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' ||
@@ -293,14 +293,13 @@ chmod 0640 "$stage/new/config.toml"
 mkdir -m 0755 "$stage/new/bin"
 mkdir -m 0700 "$stage/new/bin/.work" "$stage/new/inbox"
 chown 0:0 "$stage/new/bin" "$stage/new/bin/.work"
-cp "$source_dir/checkin-hub-rs" "$stage/new/bin/"
-ln -s checkin-hub-rs "$stage/new/bin/sichen"
+cp "$source_dir/sichen" "$stage/new/bin/"
 cp "$source_dir/update-trigger.sh" "$stage/new/"
 printf '%s\n' "$version" > "$stage/new/bin/version"
 printf '%s\n' idle > "$stage/new/bin/status"
 chown "$service_ids" "$stage/new/inbox"
-chown 0:0 "$stage/new/bin/checkin-hub-rs" "$stage/new/bin/version" "$stage/new/bin/status" "$stage/new/update-trigger.sh"
-chmod 0755 "$stage/new/bin/checkin-hub-rs" "$stage/new/update-trigger.sh"
+chown 0:0 "$stage/new/bin/sichen" "$stage/new/bin/version" "$stage/new/bin/status" "$stage/new/update-trigger.sh"
+chmod 0755 "$stage/new/bin/sichen" "$stage/new/update-trigger.sh"
 chmod 0644 "$stage/new/bin/version" "$stage/new/bin/status"
 
 exchange_entry() {
@@ -331,7 +330,7 @@ activate_installation() (
             die '仍有旧升级事务，请等待恢复后重试。'
     fi
     if ! absent "$config" || ! absent "$app/data/checkin.db"; then
-        (cd "$app" && "$source_dir/checkin-hub-rs" --run-as "$service_ids" -c "$config" backup-before-install 8>&- 9>&-) ||
+        (cd "$app" && "$source_dir/sichen" --run-as "$service_ids" -c "$config" backup-before-install 8>&- 9>&-) ||
             die '升级前数据备份失败，安装已停止。'
     fi
     touch "$stage/retain"

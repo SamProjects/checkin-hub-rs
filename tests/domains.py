@@ -1,4 +1,4 @@
-"""Offline domain policy check: python3 tests/domains.py target/release/checkin-hub-rs."""
+"""Offline domain policy check: python3 tests/domains.py target/release/sichen."""
 
 import http.client
 import json
