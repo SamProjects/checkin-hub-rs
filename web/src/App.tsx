@@ -126,7 +126,6 @@ export default function App() {
   const [authUser, setAuthUser] = useState("");
   const [rememberLogin, setRememberLogin] = useState(false);
   const [authError, setAuthError] = useState("");
-  const [setupCode, setSetupCode] = useState("");
   const [authPass, setAuthPass] = useState("");
   const [tab, setTab] = useState<TabKey>("dashboard");
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -451,9 +450,8 @@ export default function App() {
     setAuthError("");
     try {
       const endpoint = auth?.initialized ? "/api/auth/login" : "/api/auth/setup";
-      const res = await api(endpoint, { method: "POST", body: JSON.stringify({ username: authUser, password: authPass, setup_code: auth?.initialized ? undefined : setupCode }) });
+      const res = await api(endpoint, { method: "POST", body: JSON.stringify({ username: authUser, password: authPass }) });
       storeAuthToken(res.token, rememberLogin);
-      setSetupCode("");
       setAuthPass("");
       toast(auth?.initialized ? "登录成功" : "管理员初始化完成");
       boot();
@@ -484,14 +482,8 @@ export default function App() {
             <Github size={15} aria-hidden="true" /> GitHub 项目源码
           </a>
           <h1>司辰面板 · {auth.initialized ? "管理员登录" : "初始化管理员账号"}</h1>
-          <p>{auth.initialized ? "管理自动化任务与环境变量" : "首次启动请设置管理员密码（至少 6 位）以保护 Cookie 与配置安全"}</p>
+          <p>{auth.initialized ? "管理自动化任务与环境变量" : "请在设备本机创建管理员，密码至少 6 位。远程设备可通过 SSH 端口转发访问。"}</p>
           <form onSubmit={handleAuthSubmit}>
-            {!auth.initialized && <div className="field">
-              <label htmlFor="setup-code">初始化码</label>
-              <input id="setup-code" type="password" autoComplete="one-time-code" required
-                value={setupCode} onChange={e => setSetupCode(e.target.value)} />
-              <small>请从主机数据目录中的 setup-code 文件读取。默认路径为 data/setup-code。</small>
-            </div>}
             <div className="field">
               <label>用户名</label>
               <input type="text" value={authUser} onChange={e => setAuthUser(e.target.value)} required autoComplete="username" />

@@ -47,8 +47,7 @@ def benchmark(binary, count):
                     time.sleep(.05)
             else:
                 raise RuntimeError("startup timeout")
-            token = request("auth/setup", {"username": "test", "password": secrets.token_hex(),
-                "setup_code": Path(tmp, "setup-code").read_text().strip()})
+            token = request("auth/setup", {"username": "test", "password": secrets.token_hex()})
             headers["Authorization"] = "Bearer " + token["token"]
             tasks = request("tasks")
             assert len(tasks) == count

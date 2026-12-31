@@ -94,7 +94,7 @@ export async function run(ctx) {
     with serve(sys.argv[1], config) as api:
         token = api(
             "auth/setup",
-            dict(user, setup_code=Path(tmp, "setup-code").read_text().strip()),
+            user,
         )["token"]
         for key in ["ALLOWED", "UNUSED"]:
             api("envs", dict(name=key, value=fixture, enabled=True), token)

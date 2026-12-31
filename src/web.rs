@@ -30,7 +30,6 @@ pub struct WebState {
     pub db: Database,
     pub store: KvStore,
     pub config: Arc<AppConfig>,
-    pub setup_code: Option<Arc<str>>,
     pub config_path: std::path::PathBuf,
 }
 
@@ -44,39 +43,6 @@ fn random_hex(len: usize) -> String {
     let mut bytes = vec![0u8; len];
     rand::thread_rng().fill_bytes(&mut bytes);
     hex::encode(bytes)
-}
-
-/// Bootstrap is authorized by possession of a local, one-time code.
-/// Never return it in HTTP status, process arguments or logs.
-pub fn setup_code(db: &Database, dir: &std::path::Path) -> anyhow::Result<Option<Arc<str>>> {
-    use std::io::Write;
-    if db.get_setting("auth_password_hash")?.is_some() {
-        return Ok(None);
-    }
-    let path = dir.join("setup-code");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let code = match options.open(&path) {
-        Ok(mut file) => {
-            let value = random_hex(24);
-            writeln!(file, "{value}")?;
-            value
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let meta = std::fs::symlink_metadata(&path)?;
-            anyhow::ensure!(meta.is_file() && meta.len() <= 64, "无效的初始化码文件");
-            std::fs::read_to_string(&path)?.trim().to_owned()
-        }
-        Err(err) => return Err(err.into()),
-    };
-    anyhow::ensure!(code.len() == 48 && code.bytes().all(|c| c.is_ascii_hexdigit()), "无效的初始化码");
-    info!(path = %path.display(), "首次设置管理员请读取本机初始化码文件");
-    Ok(Some(code.into()))
 }
 
 fn get_or_init_secret(db: &Database) -> String {
@@ -286,7 +252,6 @@ async fn auth_status(State(st): State<WebState>, headers: HeaderMap) -> impl Int
 
 #[derive(Deserialize)]
 struct AuthPayload {
-    setup_code: Option<String>,
     username: String,
     password: String,
 }
@@ -305,8 +270,31 @@ async fn derive_password(password: String, salt: String) -> Option<String> {
     }).await.ok()
 }
 
+fn local_setup_request(peer: Option<std::net::IpAddr>, headers: &HeaderMap) -> bool {
+    let Some(authority) = headers.get(header::HOST).and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<axum::http::uri::Authority>().ok()) else {
+        return false;
+    };
+    let host = authority.host();
+    peer.is_some_and(|ip| ip.to_canonical().is_loopback())
+        && (host.eq_ignore_ascii_case("localhost") || host.trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+        && !["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip"]
+            .iter().any(|name| headers.contains_key(*name))
+        && headers.get_all(header::ORIGIN).iter().all(|value| {
+            value.to_str().ok().and_then(|value| reqwest::Url::parse(value).ok())
+                .is_some_and(|origin| {
+                    origin.scheme() == "http"
+                        && origin.host_str().is_some_and(|name| name.eq_ignore_ascii_case(host))
+                        && origin.port_or_known_default() == Some(authority.port_u16().unwrap_or(80))
+                })
+        })
+}
+
 async fn auth_setup(
     State(st): State<WebState>,
+    peer: Option<Extension<std::net::IpAddr>>,
+    headers: HeaderMap,
     Json(body): Json<AuthPayload>,
 ) -> impl IntoResponse {
     let _auth = AUTH_LOCK.lock().await;
@@ -322,9 +310,8 @@ async fn auth_setup(
             Json(json!({ "error": "管理员账号已初始化，请直接登录" })),
         );
     }
-    if !matches!((&st.setup_code, &body.setup_code),
-        (Some(expected), Some(submitted)) if submitted.trim() == expected.as_ref()) {
-        return (StatusCode::FORBIDDEN, Json(json!({"error":"请核对本机数据目录内的 setup-code 初始化码"})));
+    if !local_setup_request(peer.map(|Extension(ip)| ip), &headers) {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"请在设备本机打开面板创建管理员，远程设备可通过 SSH 端口转发访问"})));
     }
     let user = body.username.trim();
     if user.is_empty() || user.contains(':') || body.password.len() < 6 {
@@ -338,9 +325,6 @@ async fn auth_setup(
     };
     if st.db.save_admin(user, &hash, &random_hex(32), true).is_err() {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"初始化保存失败"})));
-    }
-    if let Err(err) = std::fs::remove_file(st.config.global.data_dir.join("setup-code")) {
-        tracing::warn!(%err, "无法清理已失效的初始化码文件");
     }
     let token = issue_token(&st.db, user);
     (
@@ -3219,7 +3203,6 @@ mod tests {
                 db: Database::open(&dir)?,
                 store: KvStore::open(&dir)?,
                 config: Arc::new(config),
-                setup_code: None,
                 config_path: dir.join("config.toml"),
             };
             let source = "https://example.com/demo.js";
@@ -3399,7 +3382,6 @@ mod tests {
             db: Database::open(&dir).unwrap(),
             store: KvStore::open(&dir).unwrap(),
             config: Arc::new(toml::from_str("").unwrap()),
-            setup_code: None,
                 config_path: dir.join("config.toml"),
         }));
         for (site, origin, expected) in [
@@ -3449,24 +3431,30 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("checkin-auth-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir).unwrap();
         let db = Database::open(&dir).unwrap();
-        let code = setup_code(&db, &dir).unwrap().unwrap();
-        assert_eq!(setup_code(&db, &dir).unwrap().unwrap(), code);
         let mut cfg: AppConfig = toml::from_str("").unwrap();
         cfg.global.data_dir = dir.clone();
         cfg.global.plugins_dir = dir.join("plugins");
         let state = WebState {
             db: db.clone(), store: KvStore::open(&dir).unwrap(),
-            config: Arc::new(cfg), setup_code: Some(code.clone()), config_path: dir.join("config.toml"),
+            config: Arc::new(cfg), config_path: dir.join("config.toml"),
         };
-        let payload = |setup_code| Json(AuthPayload {
-            setup_code, username: "管理员".to_owned(), password: random_hex(16),
+        let payload = || Json(AuthPayload {
+            username: "管理员".to_owned(), password: random_hex(16),
         });
-        let denied = auth_setup(State(state.clone()), payload(None)).await.into_response();
+        let mut local = HeaderMap::new();
+        local.insert(header::HOST, "127.0.0.1:5701".parse().unwrap());
+        local.insert(header::ORIGIN, "http://127.0.0.1:5701".parse().unwrap());
+        let denied = auth_setup(State(state.clone()), Some(Extension("192.0.2.1".parse().unwrap())), local.clone(), payload()).await.into_response();
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        let ok = auth_setup(State(state.clone()), payload(Some(code.to_string()))).await.into_response();
-        assert!(ok.status().is_success());
-        assert!(!dir.join("setup-code").exists());
-        assert!(setup_code(&db, &dir).unwrap().is_none());
+        let loopback = Some(Extension("127.0.0.1".parse().unwrap()));
+        let mut cross_origin = local.clone();
+        cross_origin.insert(header::ORIGIN, "http://example.com".parse().unwrap());
+        let denied = auth_setup(State(state.clone()), loopback, cross_origin, payload()).await.into_response();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let ok = auth_setup(State(state.clone()), loopback, local.clone(), payload()).await.into_response();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let repeated = auth_setup(State(state.clone()), loopback, local, payload()).await.into_response();
+        assert_eq!(repeated.status(), StatusCode::BAD_REQUEST);
         let mut headers = HeaderMap::new();
         let token = issue_token(&db, "管理员");
         headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
@@ -3527,7 +3515,7 @@ mod tests {
             .into_response();
         assert_eq!(saved.status(), StatusCode::OK);
         assert_eq!(std::fs::read_to_string(path).unwrap(), content);
-        let changed = auth_change_password(State(state), headers.clone(), payload(None)).await.into_response();
+        let changed = auth_change_password(State(state), headers.clone(), payload()).await.into_response();
         assert!(changed.status().is_success());
         assert!(verify_auth(&db, &headers).is_err());
         drop(db);

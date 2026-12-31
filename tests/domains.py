@@ -104,12 +104,11 @@ def daemon(binary, config, user):
             if process.poll() is not None:
                 output.seek(0)
                 raise AssertionError(output.read().decode(errors="replace"))
-            setup = config.parent / "setup-code"
             if request("auth/status")["initialized"]:
                 token = request("auth/login", user)["token"]
             else:
                 token = request(
-                    "auth/setup", dict(user, setup_code=setup.read_text().strip())
+                    "auth/setup", user
                 )["token"]
 
             def api(path, payload=None, *, method=None):

@@ -46,8 +46,7 @@ def check(binary, writable):
                     break
                 except ConnectionRefusedError:
                     time.sleep(.05)
-            token = api("auth/setup", {"username": "test", "password": secrets.token_hex(),
-                        "setup_code": (root / "data/setup-code").read_text().strip()})
+            token = api("auth/setup", {"username": "test", "password": secrets.token_hex()})
             headers["Authorization"] = "Bearer " + token["token"]
             status = api("system/update/status")
             assert status["enabled"] == writable, status
