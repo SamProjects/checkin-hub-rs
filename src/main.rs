@@ -16,6 +16,8 @@ mod scheduler;
 mod store;
 #[cfg(target_os = "linux")]
 mod updater;
+#[cfg(windows)]
+mod tray;
 mod vault;
 mod web;
 
@@ -58,6 +60,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Run the Windows panel with a notification-area icon
+    #[cfg(windows)]
+    Tray {
+        /// Start with the log window hidden
+        #[arg(long)]
+        silent: bool,
+    },
     /// Run daemon with built-in cron scheduler and Web UI
     Daemon {
         /// Bind address for Web UI
@@ -183,6 +192,14 @@ fn main() -> Result<()> {
         .command
         .take()
         .ok_or_else(|| anyhow!("a subcommand is required"))?;
+    #[cfg(windows)]
+    if let Commands::Tray { silent } = command {
+        let result = tray::start(cli, silent);
+        if let Err(err) = &result {
+            tray::alert(&format!("启动失败，服务已停止。\n{err}"));
+        }
+        return result;
+    }
     if matches!(command, Commands::License) {
         print!("{}", include_str!("../LICENSE"));
         return Ok(());
@@ -195,6 +212,11 @@ fn main() -> Result<()> {
             std::process::exit(code.into());
         }
     }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -202,13 +224,9 @@ fn main() -> Result<()> {
 }
 
 async fn run(cli: Cli, command: Commands) -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     match command {
+        #[cfg(windows)]
+        Commands::Tray { .. } => unreachable!(),
         Commands::BackupRestore { input, output, key, sha256 } => {
             cloud_backup::restore(&input, &output, key.as_deref(), sha256.as_deref())
         }
