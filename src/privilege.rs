@@ -58,7 +58,7 @@ pub fn apply(requested: Option<&str>) -> Result<()> {
             if let Some(ids) = target {
                 ensure!(ids == (uid, gid), "非 root 进程不能切换到指定账户");
             }
-            return Ok(());
+            return check_unprivileged_exec();
         }
         let (uid, gid) = match target {
             Some(pair) => pair,
@@ -79,6 +79,13 @@ pub fn apply(requested: Option<&str>) -> Result<()> {
             "身份切换校验失败"
         );
     }
+    check_unprivileged_exec()
+}
+
+pub fn check_unprivileged_exec() -> Result<()> {
+    ensure!(unsafe { libc::getuid() != 0 && libc::geteuid() != 0
+        && libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0usize, 0usize, 0usize, 0usize) == 1 },
+        "外部任务需要非 root 身份并启用 no_new_privs");
     // Fail closed if a custom capability policy retained any privileged rights.
     let status = std::fs::read_to_string("/proc/self/status").context("降权校验需要挂载 /proc")?;
     for key in ["CapPrm:", "CapEff:", "CapInh:"] {
