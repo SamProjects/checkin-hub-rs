@@ -1,4 +1,6 @@
 pub mod exec;
+#[cfg(target_os = "linux")]
+mod landlock;
 pub mod js;
 
 use crate::config::{GlobalConfig, TaskConfig, TaskType};
@@ -74,7 +76,7 @@ pub async fn execute_task(
                 TaskType::Js => {
                     js::run_js_task(task, global, store, &label, &account, env_map).await
                 }
-                TaskType::Exec => exec::run_exec_task(task, &label, &account).await,
+                TaskType::Exec => exec::run_exec_task(task, global, &label, &account).await,
             }
         };
 

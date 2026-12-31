@@ -48,6 +48,7 @@ struct ExecOutputJson {
 /// - Parses the last non-empty JSON line from stdout if present, otherwise falls back to exit code + output tail
 pub async fn run_exec_task(
     task: &TaskConfig,
+    global: &crate::config::GlobalConfig,
     label: &str,
     account: &HashMap<String, serde_json::Value>,
 ) -> Result<CheckinResult> {
@@ -82,6 +83,15 @@ pub async fn run_exec_task(
     cmd.env("CHECKIN_TASK_NAME", &task.name);
     cmd.env("CHECKIN_ACCOUNT_LABEL", label);
     cmd.env("CHECKIN_ACCOUNT_JSON", serde_json::to_string(account)?);
+
+    if global.exec_file_sandbox {
+        #[cfg(target_os = "linux")]
+        super::landlock::restrict(
+            &mut cmd, std::path::Path::new(command), &[&global.data_dir, &global.plugins_dir],
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("当前系统不支持外部任务文件沙箱");
+    }
 
     use std::process::Stdio;
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())

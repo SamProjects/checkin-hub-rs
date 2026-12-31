@@ -34,6 +34,8 @@ pub struct GlobalConfig {
     #[serde(default)]
     pub lock_plugins: bool,
     #[serde(default)]
+    pub exec_file_sandbox: bool,
+    #[serde(default)]
     pub plugin_env: Option<HashMap<String, Vec<String>>>,
 }
 
@@ -48,6 +50,7 @@ impl Default for GlobalConfig {
             timeout_secs: default_timeout_secs(),
             max_log_entries: 0,
             lock_plugins: false,
+            exec_file_sandbox: false,
             plugin_env: None,
         }
     }
