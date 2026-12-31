@@ -6,7 +6,13 @@ export const SESSION_EXPIRED_EVENT = "checkin-hub-session-expired";
 localStorage.removeItem(TOKEN_KEY);
 
 export function getAuthToken() {
-  return sessionStorage.getItem(TOKEN_KEY) ?? localStorage.getItem(REMEMBERED_TOKEN_KEY);
+  for (const [storage, key] of [[sessionStorage, TOKEN_KEY], [localStorage, REMEMBERED_TOKEN_KEY]] as const) {
+    const token = storage.getItem(key);
+    if (token === null) continue;
+    if (/^[!-~]+$/.test(token)) return token;
+    storage.removeItem(key);
+  }
+  return null;
 }
 
 export function hasRememberedLogin() {

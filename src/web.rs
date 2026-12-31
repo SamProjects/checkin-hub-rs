@@ -94,7 +94,7 @@ fn issue_token(db: &Database, username: &str) -> String {
     let payload = format!("{username}:{exp}");
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
     let sig = hex::encode(ring::hmac::sign(&key, payload.as_bytes()));
-    format!("{payload}:{sig}")
+    format!("v2.{}:{sig}", hex::encode(payload.as_bytes()))
 }
 
 fn verify_auth(db: &Database, headers: &HeaderMap) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
@@ -109,6 +109,16 @@ fn verify_auth(db: &Database, headers: &HeaderMap) -> Result<String, (StatusCode
             )
         })?;
 
+    let decoded;
+    let token = if let Some(encoded) = token.strip_prefix("v2.") {
+        decoded = encoded.split_once(':').and_then(|(payload, sig)| {
+            let payload = String::from_utf8(hex::decode(payload).ok()?).ok()?;
+            Some(format!("{payload}:{sig}"))
+        }).ok_or_else(|| (StatusCode::UNAUTHORIZED, Json(json!({"error": "无效的会话令牌"}))))?;
+        decoded.as_str()
+    } else {
+        token
+    };
     let parts: Vec<&str> = token.split(':').collect();
     if parts.len() != 3 {
         return Err((
@@ -3449,7 +3459,7 @@ mod tests {
             config: Arc::new(cfg), setup_code: Some(code.clone()), config_path: dir.join("config.toml"),
         };
         let payload = |setup_code| Json(AuthPayload {
-            setup_code, username: "admin".to_owned(), password: random_hex(16),
+            setup_code, username: "管理员".to_owned(), password: random_hex(16),
         });
         let denied = auth_setup(State(state.clone()), payload(None)).await.into_response();
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -3458,7 +3468,7 @@ mod tests {
         assert!(!dir.join("setup-code").exists());
         assert!(setup_code(&db, &dir).unwrap().is_none());
         let mut headers = HeaderMap::new();
-        let token = issue_token(&db, "admin");
+        let token = issue_token(&db, "管理员");
         headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
         assert!(verify_auth(&db, &headers).is_ok());
         let update_status = get_update_status(State(state.clone()), headers.clone()).await;
