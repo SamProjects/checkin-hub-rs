@@ -1048,9 +1048,10 @@ async fn run_reserved_task(st: WebState, id: i64) -> Response {
             let dur_ms = started.elapsed().as_millis() as i64;
             let all_ok = results.iter().all(|r| r.ok);
             let (title, body) = format_notification(&db_task.name, &results);
+            let output = crate::runner::format_run_log(&body, &results);
             let _ = st
                 .db
-                .record_run(Some(db_task.id), &db_task.name, all_ok, dur_ms, &title, &body);
+                .record_run(Some(db_task.id), &db_task.name, all_ok, dur_ms, &title, &output);
             if crate::runner::has_security_alert(&results)
                 || (all_ok && db_task.notify_success)
                 || (!all_ok && db_task.notify_failure)
@@ -1062,7 +1063,7 @@ async fn run_reserved_task(st: WebState, id: i64) -> Response {
                 "ok": all_ok,
                 "duration_ms": dur_ms,
                 "title": title,
-                "output": body
+                "output": output
             }))
             .into_response()
         }

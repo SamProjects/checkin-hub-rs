@@ -211,12 +211,13 @@ async fn run_scheduled(
     };
 
     let started = Instant::now();
-    let (ok, security_alert, title, body) =
+    let (ok, security_alert, title, body, output) =
         match execute_saved_task(&task, &config, &config_path, &db, &store, Some(count)).await {
             Ok(results) => {
                 let ok = results.iter().all(|result| result.ok);
                 let (title, body) = format_notification(&task.name, &results);
-                (ok, has_security_alert(&results), title, body)
+                let output = crate::runner::format_run_log(&body, &results);
+                (ok, has_security_alert(&results), title, body, output)
             }
             Err(err) => {
                 warn!(task_id = task.id, %err, "scheduled task failed");
@@ -225,11 +226,12 @@ async fn run_scheduled(
                     false,
                     format!("{} 执行异常", task.name),
                     err.to_string(),
+                    err.to_string(),
                 )
             }
         };
     let duration_ms = started.elapsed().as_millis() as i64;
-    db.record_run(Some(task.id), &task.name, ok, duration_ms, &title, &body)?;
+    db.record_run(Some(task.id), &task.name, ok, duration_ms, &title, &output)?;
 
     let waiting_for_retry = if ok || task.max_retries == 0 {
         false

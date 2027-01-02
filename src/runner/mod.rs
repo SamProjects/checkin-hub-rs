@@ -19,6 +19,8 @@ pub struct CheckinResult {
     #[serde(default)]
     pub details: Option<String>,
     #[serde(skip)]
+    diagnostics: Option<String>,
+    #[serde(skip)]
     security_alert: bool,
 }
 
@@ -33,6 +35,7 @@ impl CheckinResult {
             ok,
             summary,
             details: None,
+            diagnostics: None,
             security_alert: false,
         }
     }
@@ -88,6 +91,7 @@ pub async fn execute_task(
                     ok: false,
                     summary: err.to_string(),
                     details: None,
+                    diagnostics: None,
                     security_alert: true,
                 });
                 break;
@@ -97,6 +101,7 @@ pub async fn execute_task(
                 ok: false,
                 summary: format!("执行错误: {err}"),
                 details: None,
+                diagnostics: None,
                 security_alert: false,
             },
             Err(_) => CheckinResult {
@@ -104,6 +109,7 @@ pub async fn execute_task(
                 ok: false,
                 summary: format!("执行超时 ({}s)", task_timeout.as_secs()),
                 details: None,
+                diagnostics: None,
                 security_alert: false,
             },
         };
@@ -143,6 +149,22 @@ pub fn format_notification(task_name: &str, results: &[CheckinResult]) -> (Strin
     }
     (title, lines.join("\n"))
 }
+
+/// Extra plugin diagnostics are only included in the saved run and manual output.
+pub fn format_run_log(body: &str, results: &[CheckinResult]) -> String {
+    let mut output = body.to_owned();
+    for result in results {
+        if let Some(log) = result.diagnostics.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            output.push_str(&format!("\n\n【{} · 执行诊断】\n", result.account));
+            output.extend(log.chars().take(4096));
+            if log.chars().nth(4096).is_some() {
+                output.push_str("…（已截断）");
+            }
+        }
+    }
+    output
+}
+
 /// Remove exact account values, Cookie components and coalesced multi-account
 /// values before the same result is used by the CLI, HTTP, database and notifier.
 fn redact(text: &mut String, secret: &str) {
@@ -176,6 +198,9 @@ fn clean_result(
         redact(&mut result.summary, value);
         if let Some(details) = &mut result.details {
             redact(details, value);
+        }
+        if let Some(log) = &mut result.diagnostics {
+            redact(log, value);
         }
     };
     for value in env.values().chain(task.env.values()) {
@@ -214,4 +239,17 @@ fn only_runtime_security_alerts_get_security_notification() {
     result.security_alert = true;
     assert!(has_security_alert(std::slice::from_ref(&result)));
     assert_eq!(format_notification("demo", &[result]).0, "安全警报 demo");
+}
+
+#[test]
+fn diagnostics_are_only_in_run_log() {
+    let mut result = CheckinResult::backup(Ok("完成".into()));
+    let (_, body) = format_notification("demo", std::slice::from_ref(&result));
+    assert_eq!(format_run_log(&body, std::slice::from_ref(&result)), body);
+    result.diagnostics = Some("诊断".repeat(3000));
+    let results = [result];
+    assert_eq!(format_notification("demo", &results).1, body);
+    let output = format_run_log(&body, &results);
+    assert!(output.contains("执行诊断"));
+    assert!(output.ends_with("（已截断）"));
 }

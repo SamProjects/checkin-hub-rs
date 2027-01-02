@@ -20,7 +20,7 @@
 
 ## 添加签到或脚本任务
 
-1. 在「订阅管理」添加 [司辰插件仓库](https://github.com/SamProjects/checkin-hub-rs-plugins)，同步并按提示确认插件需要访问的域名。
+1. 在「订阅管理」添加 [司辰插件仓库](https://github.com/SamProjects/sichen-plugins)，同步并按提示确认插件需要访问的域名。
 2. 按插件说明，在「环境变量」填写所需的 Cookie 或 Token。
 3. 到「定时任务」找到同步进来的任务，先点「运行」检查结果。想每天凌晨执行，就编辑任务，将 Cron 改为 `0 0 * * *`。表单会预览接下来 10 次运行时间。
 

@@ -297,8 +297,9 @@ async fn run(cli: Cli, command: Commands) -> Result<()> {
                 let dur_ms = started.elapsed().as_millis() as i64;
                 let all_ok = results.iter().all(|r| r.ok);
                 let (title, body) = runner::format_notification(&dt.name, &results);
-                let _ = db.record_run(Some(dt.id), &dt.name, all_ok, dur_ms, &title, &body);
-                println!("{title}\n{body}\n");
+                let output = crate::runner::format_run_log(&body, &results);
+                let _ = db.record_run(Some(dt.id), &dt.name, all_ok, dur_ms, &title, &output);
+                println!("{title}\n{output}\n");
                 let wants_notification = if all_ok {
                     dt.notify_success
                 } else {

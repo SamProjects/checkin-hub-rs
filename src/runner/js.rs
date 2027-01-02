@@ -43,6 +43,8 @@ struct JsRunOutput {
     summary: String,
     #[serde(default)]
     details: Option<String>,
+    #[serde(default)]
+    diagnostics: Option<String>,
 }
 
 pub fn resolve_plugin_path(plugins_dir: &Path, plugin: &str) -> Result<PathBuf> {
@@ -517,13 +519,14 @@ pub async fn run_js_task(
     let raw_result = result.map_err(|e| anyhow!("js execution error: {e}"))?;
 
     let parsed: JsRunOutput = serde_json::from_str(&raw_result)
-        .context("插件须返回 { ok, summary, details? }")?;
+        .context("插件须返回 { ok, summary, details?, diagnostics? }")?;
 
     Ok(CheckinResult {
         account: label.to_string(),
         ok: parsed.ok,
         summary: parsed.summary,
         details: parsed.details,
+        diagnostics: parsed.diagnostics,
         security_alert: false,
     })
 }
@@ -536,6 +539,36 @@ fn store_error(err: anyhow::Error) -> rquickjs::Error {
 mod outbound_tests {
     use super::*;
     use crate::runner::{execute_task, format_notification};
+    #[tokio::test]
+    async fn plugin_diagnostics_are_redacted_and_excluded_from_notifications() {
+        let root = std::env::temp_dir().join(format!("sichen-log-{}", rand::random::<u64>()));
+        let plugins_dir = root.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(plugins_dir.join("main.js"), r#"
+            // @domains good.example
+            export async function run(ctx) {
+                return { ok: false, summary: "失败", diagnostics: "all_reward " + ctx.account.cookie };
+            }
+        "#).unwrap();
+        let task: TaskConfig = toml::from_str(r#"
+            name = "diagnostics"
+            type = "js"
+            plugin = "main"
+            cron = "0 0 * * *"
+            accounts = [{ cookie = "private-cookie" }]
+        "#).unwrap();
+        let global = GlobalConfig { plugins_dir, ..GlobalConfig::default() };
+        let store = KvStore::open(&root).unwrap();
+        let results = execute_task(&task, &global, &store, &HashMap::new()).await.unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+        let (_, body) = format_notification(&task.name, &results);
+        assert!(!body.contains("all_reward"));
+        let output = crate::runner::format_run_log(&body, &results);
+        assert!(output.contains("all_reward [已隐藏]"), "{output}");
+        assert!(!output.contains("private-cookie"));
+    }
+
 
     #[tokio::test]
     async fn denial_from_import_stops_catching_plugin_and_remaining_accounts() {
